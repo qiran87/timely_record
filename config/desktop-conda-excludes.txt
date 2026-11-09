@@ -1,0 +1,5 @@
+# Installed from config/desktop-conda-osx64-py311-candidate-explicit.txt.
+# Exclude these from PyPI resolution because PyPI has no compatible Intel macOS wheels.
+torch
+torchaudio
+torchcodec

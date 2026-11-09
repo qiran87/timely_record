@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:timely-record:model-catalog:v1",
+  "title": "Timely Record approved model catalog v1",
+  "description": "Structural contract only. Signature, monotonic sequence, complete asset closure, rights, trusted URL and core preflight require separate release and client checks. No catalog is approved for publication yet.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "catalog_sequence",
+    "issued_at",
+    "expires_at",
+    "key_id",
+    "signature",
+    "pack"
+  ],
+  "properties": {
+    "schema_version": { "const": "model_catalog.v1" },
+    "catalog_sequence": { "type": "integer", "minimum": 1 },
+    "issued_at": { "type": "string", "format": "date-time" },
+    "expires_at": { "type": "string", "format": "date-time" },
+    "key_id": { "type": "string", "minLength": 1 },
+    "signature": { "type": "string", "minLength": 1, "description": "Base64 Ed25519 signature over canonical JSON payload without this field" },
+    "pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pack_id",
+        "pack_version",
+        "config_id",
+        "core_version_range",
+        "protocol_version",
+        "min_app_version",
+        "platform_capabilities",
+        "components",
+        "files"
+      ],
+      "properties": {
+        "pack_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+        "pack_version": { "type": "string", "minLength": 1 },
+        "config_id": { "type": "string", "minLength": 1 },
+        "core_version_range": { "type": "string", "minLength": 1 },
+        "protocol_version": { "type": "string", "minLength": 1 },
+        "min_app_version": { "type": "string", "minLength": 1 },
+        "platform_capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["windows-x64", "macos-x64", "macos-arm64"] }
+        },
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Signed, read-only user-facing metadata. Every file must reference exactly one declared component; release validation enforces unique component IDs and complete file ownership.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["component_id", "display_name_zh", "purpose_zh"],
+            "properties": {
+              "component_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+              "display_name_zh": { "type": "string", "minLength": 1 },
+              "purpose_zh": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "component_id",
+              "asset_id",
+              "relative_path",
+              "bytes",
+              "sha256",
+              "source_url",
+              "source_revision",
+              "source_type",
+              "license_id",
+              "license_notice",
+              "redistribution_record_id"
+            ],
+            "properties": {
+              "component_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+              "asset_id": { "type": "string", "minLength": 1 },
+              "relative_path": { "type": "string", "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*//)[A-Za-z0-9][A-Za-z0-9._/-]*$" },
+              "bytes": { "type": "integer", "minimum": 1 },
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "source_url": { "type": "string", "format": "uri", "pattern": "^https://" },
+              "source_revision": { "type": "string", "minLength": 1 },
+              "source_type": { "type": "string", "minLength": 1 },
+              "license_id": { "type": "string", "minLength": 1 },
+              "license_notice": { "type": "string", "minLength": 1 },
+              "redistribution_record_id": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

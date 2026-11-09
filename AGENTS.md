@@ -1,0 +1,41 @@
+# Project instructions for Codex
+
+## Read the project documents first
+
+- Product scope, CLI contract, model adapters, acceptance checks: [PRD](prd/offline_recording_to_minutes_prd_and_technical_selection.md).
+- PC MVP current decision: [PC MVP PRD](prd/pc_local_mvp_prd_20261109.md) and [five-component development plan](config/pc_mvp_model_experiments.v1.json) select Silero VAD, SenseVoice INT8, Qwen3 ForcedAligner 0.6B, NVIDIA Nemotron-3-Diarization Q8_0, and Qwen3-4B Q4 as the sole target pipeline. First connect the full chain; do not schedule a Community-1 versus Nemotron quality comparison for this MVP. Legacy `models.lock.json` configurations remain for independent CLI and historical-run compatibility, not for the PC MVP package or model catalog. Nemotron weights and adapter are not yet present/runnable as of 2026-11-09.
+- Exact asset sources, manual download steps, local paths, and dependency handoff: [model download guide](docs/model_download_and_offline_handoff_guide.md). Read the relevant section before changing a download command or declaring an asset ready. Keep detailed links and version tables in that guide rather than copying them here.
+- Inspect `model_store/` and `deps_store/` on every new task; the user's manual downloads may have changed since this file was written. Verify actual files, hashes, Git commits, and target platform before using them.
+
+## Keep the three local environments separate
+
+1. `.venv-model-download` is **only for model downloads with `hf`**. For an interactive download terminal, from the project root use:
+
+   ```bash
+   source .venv-model-download/bin/activate
+   MODEL_ROOT="$PWD/model_store"
+   ```
+
+   In independent agent shell calls, use `./.venv-model-download/bin/hf` directly instead of assuming a previous `source` persists. Do not install or run the Demo's PC inference packages in this virtual environment. Never print or request a Hugging Face token; gated-model access is completed by the user in the browser.
+2. `deps_store/miniforge3` provides `mamba`; `deps_store/host-tools` contains the host's FFmpeg 9.0.2, ffprobe, and CMake 4.4.5. It has **no Python inference environment**. The user's interactive `~/.zshrc` already exposes these tools, so user-facing instructions can use `ffmpeg`, `ffprobe`, and `cmake` directly. In noninteractive agent commands, resolve their absolute paths or set PATH within that process. Do not require a user-facing wrapper command.
+3. `deps_store/desktop-python` is the Intel Mac PC inference environment. Its 126 conda packages are pinned in `config/desktop-conda-osx64-py311-candidate-explicit.txt`; the 132 PyPI wheels are pinned in `requirements-desktop.in`, `config/pylock.desktop.toml`, and `config/desktop-pypi-wheel-manifest.json`. The user manually downloaded all packages; SHA256 verification, offline installation, `pip check`, and imports passed. Reproduce with the guide §3.4 and `scripts/install_desktop_python.sh`; `scripts/normalize_desktop_metadata.py` handles stale conda metadata after pip replaces a package. Qwen3-ASR-1.7B weights load but a 11.5-second CPU inference did not finish within 8 minutes; keep `desktop-qwen-v1` disabled and do not report it as a quality-tested pipeline. Qwen ForcedAligner and pyannote short inference passed. `requirements-host.lock` was an obsolete all-pip placeholder; do not reference it.
+
+## Python interpreter rule for local integration
+
+- For every local Demo preflight, run, evaluation, test, or debugging command that executes project Python code, use `./setup.sh`, `./run_demo.sh`, `./evaluate.sh`, or the explicit `./.venv-demo/bin/python` from the project root. These entry scripts resolve and invoke `.venv-demo/bin/python` themselves. For tests, use `./.venv-demo/bin/python -m unittest discover -s tests -v`.
+- Stages that need PC-only inference dependencies invoke `deps_store/desktop-python/bin/python` explicitly. When checking or installing that environment directly, use `./deps_store/desktop-python/bin/python` and `./deps_store/desktop-python/bin/python -m pip`, as appropriate. Use `./.venv-demo/bin/python -m pip` for Demo-environment packages.
+- Use `.venv-model-download` only for model downloads and `hf` checks. In an interactive terminal, `source .venv-model-download/bin/activate` in the same shell; in independent agent shell calls, use `./.venv-model-download/bin/python` or `./.venv-model-download/bin/hf` explicitly. It is not the Demo inference environment.
+- Do not use bare `python`, `python3`, or `pip`, or fall back to a system/pyenv Python, for the project operations above. Shell activation does not persist across independent agent calls; use the explicit interpreter path unless activation and the command are in the same shell. Host Python is permitted only to bootstrap a missing virtual environment with `python3 -m venv`; use that environment's interpreter immediately afterward.
+
+## PC release package gate
+
+- The current scripts describe a developer-machine Demo, not a self-contained release package. A PC release must account for the selected pipeline's `.venv-demo` packages, any `deps_store/desktop-python` packages, FFmpeg and C/C++ runners, model files, configuration, and required native libraries. Building with the host Python, or copying only `src/` and the shell scripts, is not sufficient.
+- Run any Python packaging tool through the explicitly selected project environment interpreter, such as `./.venv-demo/bin/python -m <packager>`. Do not assume that activating a venv alone includes dependencies from the separate desktop Python environment, external executables, native libraries, or model weights. Define which assets the package contains and which an installer must provision and verify before calling it directly usable.
+- Treat copied virtualenv and conda directories as potentially non-relocatable. Build or install them for the final package layout, or use a verified relocation process; inspect shebangs, dynamic-library paths, and absolute prefixes. Never silently depend on the developer machine's Python, PATH, Homebrew, existing model cache, or project checkout.
+- Before declaring a PC package ready for external use, unpack or install the exact artifact in a clean target-architecture environment without the developer environments or network, then run its own preflight and a representative end-to-end audio task. Verify all three output documents, readback after restart, and clear failure for missing required assets. Record the tested OS/architecture, pipeline/configuration, package contents, and remaining limits. A successful build or import check alone does not pass this gate.
+
+## Asset and runtime rules
+
+- The user prefers to download model weights, large archives, Git repositories, and bulk runtime dependencies manually. Prepare exact versioned URLs, sizes, hashes, and target paths before handing off; do not start long downloads or overwrite existing assets as part of ordinary development. Read-only metadata checks and small compatibility probes are fine.
+- Store models under `model_store/`, third-party source and packages under `deps_store/`, and user recordings/results only in their designated input/output paths. Do not commit downloaded assets or credentials.
+- Implement `setup.sh`, `run_demo.sh`, and `evaluate.sh` to locate host tools from the project root and fail clearly when missing. They must not depend on the caller's `~/.zshrc`, current directory, or a prior `export PATH`. Android uses its own Termux tools; never run macOS binaries there. Formal audio processing must not download models or access cloud inference.

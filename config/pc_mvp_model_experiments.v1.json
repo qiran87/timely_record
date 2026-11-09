@@ -1,0 +1,131 @@
+{
+  "schema_version": "pc_mvp_model_experiments.v1",
+  "status": "mvp_development_plan_not_release_catalog",
+  "as_of": "2026-11-09",
+  "core_config_source": "config/models.lock.json",
+  "file_list_scope": "identity_hash_anchors_only; full recursive snapshots and runtime dependencies must be inventoried before release",
+  "test_policy": {
+    "speaker_model": "nemotron3-diarization-q8",
+    "cross_model_effect_comparison": false,
+    "first_milestone": "short_audio_and_15_minute_end_to_end_with_three_documents",
+    "release_quality_gate": "absolute_metrics_on_24_preregistered_zh_en_mixed_recordings"
+  },
+  "profiles": [
+    {
+      "profile_id": "pc-nemotron3-q8-mvp-v1",
+      "core_config_id": "desktop-sensevoice-aligned-nemotron3-qwen4-v1",
+      "core_config_status": "planned_adapter_not_runnable",
+      "purpose": "sole PC MVP target pipeline; speaker stage uses NVIDIA Nemotron-3-Diarization Q8_0",
+      "asset_ids": [
+        "silero-vad",
+        "sensevoice-int8",
+        "qwen3-forced-aligner-0.6b",
+        "nemotron3-diarization-q8",
+        "qwen3-4b-q4-summary"
+      ],
+      "required_adapter": "nemo_speech_cpp_nemotron3_q8",
+      "output_contract": "speaker_turns.json compatible with current pipeline"
+    }
+  ],
+  "assets": {
+    "silero-vad": {
+      "role": "vad",
+      "display_name_zh": "Silero VAD",
+      "purpose_zh": "识别录音中的语音与静音片段，减少后续处理的无效音频。",
+      "source": {
+        "provider": "github",
+        "repo": "snakers4/silero-vad",
+        "revision": "066409f3d9db45a30d21dfcbf9147826ffdd7052"
+      },
+      "files": [
+        {
+          "path": "model_store/shared/silero-vad/silero_vad.onnx",
+          "bytes": 2327524,
+          "sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3"
+        }
+      ]
+    },
+    "sensevoice-int8": {
+      "role": "asr",
+      "display_name_zh": "SenseVoice INT8",
+      "purpose_zh": "把语音转成原文文字。",
+      "source": {
+        "provider": "github_release",
+        "repo": "k2-fsa/sherpa-onnx",
+        "tag": "asr-models",
+        "archive": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
+      },
+      "files": [
+        {
+          "path": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+          "bytes": 239233841,
+          "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+        },
+        {
+          "path": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
+          "bytes": 315894,
+          "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+        }
+      ],
+      "rights_status": "conversion_and_redistribution_review_pending"
+    },
+    "qwen3-forced-aligner-0.6b": {
+      "role": "timestamp_alignment",
+      "display_name_zh": "Qwen3 ForcedAligner 0.6B",
+      "purpose_zh": "将转写文字对齐到音频时间，支持按时间回听。",
+      "source": {
+        "provider": "huggingface",
+        "repo": "Qwen/Qwen3-ForcedAligner-0.6B",
+        "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"
+      },
+      "snapshot_required": true,
+      "files": [
+        {
+          "path": "model_store/desktop/aligner-qwen3-0.6b/model.safetensors",
+          "bytes": 1835544544,
+          "sha256": "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7"
+        }
+      ]
+    },
+    "nemotron3-diarization-q8": {
+      "role": "speaker_diarization_candidate",
+      "display_name_zh": "NVIDIA Nemotron-3-Diarization Q8_0",
+      "purpose_zh": "区分不同说话人，并标记重叠发言。",
+      "source": {
+        "provider": "huggingface",
+        "repo": "nvidia/Nemotron-3-Diarization",
+        "revision": "f667ed73aee57d40cc39428eb768b4fd87a0a29e",
+        "gated": false,
+        "license": "openmdw-1.1"
+      },
+      "files": [
+        {
+          "path": "model_store/desktop/speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
+          "bytes": 107012128,
+          "sha256": "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+        }
+      ],
+      "local_status": "not_downloaded_as_of_2026-11-09",
+      "runtime_status": "adapter_not_implemented",
+      "rights_status": "license_and_runtime_review_pending"
+    },
+    "qwen3-4b-q4-summary": {
+      "role": "meeting_summary",
+      "display_name_zh": "Qwen3-4B Q4",
+      "purpose_zh": "依据转写内容生成会议纪要草稿。",
+      "source": {
+        "provider": "huggingface",
+        "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        "revision": "a06e946bb6b655725eafa393f4a9745d460374c9"
+      },
+      "files": [
+        {
+          "path": "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+          "bytes": 2497281120,
+          "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597"
+        }
+      ],
+      "rights_status": "quantization_and_redistribution_review_pending"
+    }
+  }
+}

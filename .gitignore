@@ -1,0 +1,83 @@
+# Local model weights, downloaded tools/source, and authorized recordings
+/model_store/
+/deps_store/
+/data/
+/samples/
+/recordings/
+
+# Demo runs and generated user documents
+/runs/
+/outputs/
+/artifacts/
+/logs/
+
+# Local research and download caches
+/.web-research-cache/
+/.firecrawl/
+/.cache/
+
+# Python environments, caches, and packaging output
+/.venv-model-download/
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# C/C++ and app build output
+build/
+dist/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+.gradle/
+.cxx/
+
+# Local credentials and machine-specific settings
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+
+# Large model formats accidentally placed outside model_store
+*.gguf
+*.safetensors
+*.onnx
+*.ckpt
+*.pt
+*.pth
+
+# Audio recordings accidentally placed outside data/samples/recordings
+*.m4a
+*.aac
+*.amr
+*.3gp
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.opus
+*.webm
+*.mp4
+
+# Editor and OS noise
+.DS_Store
+._*
+.idea/
+*.swp
+*.swo
+*~

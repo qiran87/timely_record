@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Offline recording-to-minutes demo. All model IO is local."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import wave
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = ROOT / "config/models.lock.json"
+STAGES = ("input", "vad", "asr", "timestamp_alignment", "diarization", "alignment", "summary", "export")
+ARTIFACTS = {
+    "input": ("input.json", "canonical.wav"),
+    "vad": ("regions.json", "chunks.json"),
+    "asr": ("asr_raw.json",),
+    "timestamp_alignment": ("asr_timed.json",),
+    "diarization": ("speaker_turns.json",),
+    "alignment": ("transcript.json",),
+    "summary": ("minutes.json",),
+    "export": (),
+}
+PUBLIC_FILES_V1 = ("meeting_transcript.md", "meeting_minutes.md")
+PUBLIC_FILES_V2 = ("meeting_transcript.md", "meeting_readable_transcript.md", "meeting_minutes.md")
+
+
+def public_files(manifest: dict) -> tuple[str, ...]:
+    version = manifest.get("output_contract_version", 1)
+    if version == 1:
+        return PUBLIC_FILES_V1
+    if version == 2:
+        return PUBLIC_FILES_V2
+    raise DemoError("OUTPUT_CONTRACT_UNSUPPORTED", f"Unknown output contract version: {version}")
+
+
+class DemoError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def dump(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def read(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def command(args: list[str], log: Path | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+    try:
+        p = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except FileNotFoundError as e:
+        raise DemoError("TOOL_MISSING", str(e)) from e
+    except subprocess.TimeoutExpired as e:
+        raise DemoError("TIMEOUT", "Command exceeded time limit: " + args[0]) from e
+    if log:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("ARGV: " + repr(args) + "\n\nSTDOUT:\n" + p.stdout + "\nSTDERR:\n" + p.stderr)
+    if p.returncode:
+        raise DemoError("STAGE_COMMAND_FAILED", f"{Path(args[0]).name} exited {p.returncode}; see {log}")
+    return p
+
+
+def ff(name: str) -> Path:
+    p = ROOT / "deps_store/host-tools/bin" / name
+    if p.is_file():
+        return p
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    raise DemoError("TOOL_MISSING", f"{name} missing; expected {p}")
+
+
+def model_paths(config: dict) -> dict[str, Path]:
+    paths = {
+        "vad": ROOT / "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": ROOT / "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": ROOT / "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "speaker_alignment_runtime": ROOT / "src/speaker_alignment.py",
+    }
+    asr = config["asr"]
+    if asr == "whisper_cpp":
+        paths["asr"] = ROOT / "model_store/mobile/whisper-small/ggml-small.bin"
+        paths["asr_runtime"] = ROOT / "deps_store/build/whisper/bin/whisper-cli"
+    elif asr == "sensevoice_onnx":
+        d = ROOT / "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+        paths.update(asr=d / "model.int8.onnx", asr_tokens=d / "tokens.txt")
+    elif asr == "firered_ctc_onnx":
+        d = ROOT / "model_store/mobile/asr-firered-ctc/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25"
+        paths.update(asr=d / "model.int8.onnx", asr_tokens=d / "tokens.txt")
+    elif asr == "qwen3_asr":
+        d = ROOT / "model_store/desktop/asr-qwen3-1.7b"
+        paths.update(asr=d / "model.safetensors.index.json",
+                     asr_shard_1=d / "model-00001-of-00002.safetensors",
+                     asr_shard_2=d / "model-00002-of-00002.safetensors",
+                     asr_config=d / "config.json", asr_tokenizer=d / "tokenizer_config.json",
+                     asr_vocab=d / "vocab.json", asr_merges=d / "merges.txt",
+                     asr_preprocessor=d / "preprocessor_config.json",
+                     asr_generation=d / "generation_config.json",
+                     asr_chat_template=d / "chat_template.json")
+    timestamp_adapter = config.get("timestamp_alignment", "qwen_forced_aligner" if asr == "qwen3_asr" else "passthrough")
+    if timestamp_adapter == "qwen_forced_aligner":
+        a = ROOT / "model_store/desktop/aligner-qwen3-0.6b"
+        paths.update(aligner=a / "model.safetensors", aligner_config=a / "config.json",
+                     aligner_tokenizer=a / "tokenizer_config.json",
+                     aligner_vocab=a / "vocab.json", aligner_merges=a / "merges.txt",
+                     aligner_preprocessor=a / "preprocessor_config.json",
+                     aligner_generation=a / "generation_config.json",
+                     aligner_chat_template=a / "chat_template.json")
+    elif timestamp_adapter != "passthrough":
+        raise DemoError("CONFIG_INVALID", f"Unknown timestamp adapter: {timestamp_adapter}")
+    if config["diarization"] == "pyannote":
+        d = ROOT / "model_store/desktop/pyannote-community-1"
+        paths.update(pyannote=d / "config.yaml",
+                     pyannote_segmentation=d / "segmentation/pytorch_model.bin",
+                     pyannote_embedding=d / "embedding/pytorch_model.bin",
+                     pyannote_plda=d / "plda/plda.npz",
+                     pyannote_xvec=d / "plda/xvec_transform.npz")
+    if asr == "qwen3_asr" or timestamp_adapter == "qwen_forced_aligner" or config["diarization"] == "pyannote":
+        paths["desktop_python"] = ROOT / "deps_store/desktop-python/bin/python"
+        paths["desktop_worker"] = ROOT / "src/desktop_inference.py"
+    paths["summary"] = ROOT / ("model_store/mobile/summary-q4/Qwen3-1.7B-Q4_K_M.gguf" if config["summary"] == "llama_cpp_mobile" else "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
+    paths["summary_runtime"] = ROOT / "deps_store/build/llama/bin/llama-completion"
+    for key, value in config.get("paths", {}).items():
+        if key not in paths:
+            raise DemoError("CONFIG_INVALID", f"Unknown model path key: {key}")
+        candidate = Path(value)
+        paths[key] = candidate if candidate.is_absolute() else ROOT / candidate
+    return paths
+
+
+def active_target() -> str:
+    return "android" if "ANDROID_ROOT" in os.environ or Path("/data/data/com.termux/files/usr").exists() else "host"
+
+
+def preflight(config: dict, target: str) -> dict:
+    if target != active_target():
+        raise DemoError("TARGET_MISMATCH", f"Requested {target}, actual {active_target()}")
+    if target == "android" and config["pipeline"] == "desktop":
+        raise DemoError("UNSUPPORTED_TARGET", "desktop pipeline cannot run on Android")
+    ff("ffprobe")
+    ff("ffmpeg")
+    if config.get("status") == "cpu_feasibility_blocked":
+        raise DemoError("MODEL_TOO_SLOW", "desktop-qwen-v1 weights and dependencies load, but Qwen3-ASR-1.7B returned no text within 8 minutes for 11.5 seconds of speech on this Intel Mac; use a named desktop CPU fallback config")
+    if config.get("status") == "dependency_preflight_only":
+        raise DemoError("DEPENDENCY_MISSING", "Desktop inference dependencies or short-model validation are incomplete")
+    try:
+        import sherpa_onnx  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError as e:
+        raise DemoError("DEPENDENCY_MISSING", f"Demo Python dependency missing: {e}") from e
+    paths = model_paths(config)
+    missing = [f"{key}: {p}" for key, p in paths.items() if not p.is_file()]
+    if missing:
+        raise DemoError("MODEL_MISSING", "Missing files:\n" + "\n".join(missing))
+    return {key: {"path": str(p), "sha256": digest(p)} for key, p in paths.items()}
+
+
+def normalize(inp: Path, run: Path) -> dict:
+    if inp.stat().st_size > 2 * 1024**3:
+        raise DemoError("INPUT_TOO_LARGE", "Audio file exceeds 2 GiB")
+    probe = command([str(ff("ffprobe")), "-v", "error", "-show_entries", "format=duration,size:stream=index,codec_type,codec_name,sample_rate,channels", "-of", "json", str(inp)], run / "logs/ffprobe.log")
+    meta = json.loads(probe.stdout)
+    if any(s.get("codec_type") == "video" for s in meta.get("streams", [])):
+        raise DemoError("INPUT_VIDEO_STREAM", "Video streams are outside P0 input boundary")
+    streams = [s for s in meta.get("streams", []) if s.get("codec_type") == "audio"]
+    if not streams:
+        raise DemoError("INPUT_NO_AUDIO", "No audio stream in input")
+    if len(streams) != 1:
+        raise DemoError("INPUT_MULTIPLE_AUDIO_STREAMS", "Expected one audio stream")
+    duration = round(float(meta["format"]["duration"]) * 1000)
+    if duration <= 0:
+        raise DemoError("INPUT_DURATION_INVALID", str(duration))
+    if duration > 60 * 60 * 1000:
+        raise DemoError("INPUT_TOO_LONG", "Audio exceeds 60 minutes")
+    wav = run / "canonical.wav"
+    command([str(ff("ffmpeg")), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(inp), "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", str(wav)], run / "logs/ffmpeg.log")
+    with wave.open(str(wav), "rb") as w:
+        frames = w.getnframes()
+        if w.getnchannels() != 1 or w.getframerate() != 16000 or frames == 0:
+            raise DemoError("NORMALIZATION_FAILED", "Canonical WAV invalid")
+        decoded_ms = round(frames / 16)
+    if abs(decoded_ms - duration) > 1000:
+        raise DemoError("NORMALIZATION_FAILED", f"Duration mismatch: {duration} vs {decoded_ms} ms")
+    obj = {"schema_version": "1.0", "path": str(inp), "input_sha256": digest(inp), "duration_ms": decoded_ms, "probe": meta, "canonical_sha256": digest(wav)}
+    dump(run / "input.json", obj)
+    return obj
+
+
+def samples(wav: Path):
+    import numpy as np
+    with wave.open(str(wav), "rb") as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+
+
+def make_chunks(regions: list[dict]) -> list[dict]:
+    chunks = []
+    for region_idx, r in enumerate(regions):
+        start = r["start_ms"]
+        while start < r["end_ms"]:
+            stop = min(r["end_ms"], start + 12000)
+            if 0 < r["end_ms"] - stop < 2500:
+                stop = r["end_ms"]
+            chunks.append({"id": f"chunk_{len(chunks)+1:04d}", "region_id": f"region_{region_idx+1:04d}",
+                           "start_ms": max(r["start_ms"], start - 500), "end_ms": min(r["end_ms"], stop + 500),
+                           "core_start_ms": start, "core_end_ms": stop})
+            start = stop
+    return chunks
+
+
+def vad_stage(run: Path, paths: dict):
+    import sherpa_onnx
+    import numpy as np
+    x = samples(run / "canonical.wav")
+    cfg = sherpa_onnx.VadModelConfig()
+    cfg.silero_vad.model = paths["vad"]["path"]
+    cfg.silero_vad.threshold = 0.5
+    cfg.silero_vad.min_silence_duration = 0.35
+    cfg.silero_vad.min_speech_duration = 0.25
+    cfg.silero_vad.max_speech_duration = 20
+    cfg.sample_rate = 16000
+    detector = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
+    step = cfg.silero_vad.window_size
+    regions = []
+    for i in range(0, len(x), step):
+        detector.accept_waveform(x[i:i + step])
+        while not detector.empty():
+            q = detector.front
+            regions.append({"start_ms": round(q.start * 1000 / 16000), "end_ms": round((q.start + len(q.samples)) * 1000 / 16000)})
+            detector.pop()
+    detector.flush()
+    while not detector.empty():
+        q = detector.front
+        regions.append({"start_ms": round(q.start * 1000 / 16000), "end_ms": round((q.start + len(q.samples)) * 1000 / 16000)})
+        detector.pop()
+    duration = read(run / "input.json")["duration_ms"]
+    regions = [dict(start_ms=max(0, r["start_ms"]), end_ms=min(duration, r["end_ms"])) for r in regions if r["end_ms"] > r["start_ms"]]
+    quality = {"peak": round(float(np.max(np.abs(x))), 4), "rms": round(float(np.sqrt(np.mean(x * x))), 4), "clipping_fraction": round(float(np.mean(np.abs(x) >= 0.98)), 6)}
+    dump(run / "regions.json", {"schema_version": "1.0", "regions": regions, "quality": quality})
+    chunks = make_chunks(regions)
+    dump(run / "chunks.json", {"schema_version": "1.0", "chunks": chunks})
+
+
+def language(text: str) -> str:
+    zh = bool(re.search(r"[\u3400-\u9fff]", text))
+    en = bool(re.search(r"[A-Za-z]", text))
+    return "mixed" if zh and en else "zh" if zh else "en" if en else "unknown"
+
+
+def asr_stage(run: Path, config: dict, paths: dict):
+    regions = read(run / "regions.json")["regions"]
+    chunks = read(run / "chunks.json")["chunks"]
+    if not regions:
+        dump(run / "asr_raw.json", {"schema_version": "1.0", "segments": []})
+        return
+    if config["asr"] == "qwen3_asr":
+        command([paths["desktop_python"]["path"], paths["desktop_worker"]["path"],
+                 "asr", "--run", str(run), "--model-dir", str(Path(paths["asr"]["path"]).parent),
+                 "--max-new-tokens", str(config.get("asr_max_new_tokens", 128))],
+                run / "logs/asr.log", timeout=3600)
+        return
+    entries = []
+    if config["asr"] == "whisper_cpp":
+        prefix = run / "raw/whisper"
+        prefix.parent.mkdir(exist_ok=True)
+        command([paths["asr_runtime"]["path"], "-m", paths["asr"]["path"], "-f", str(run / "canonical.wav"), "-l", "auto", "-t", "4", "-ng", "-oj", "-of", str(prefix), "-np"], run / "logs/asr.log")
+        result = read(prefix.with_suffix(".json"))
+        for item in result.get("transcription", []):
+            offsets = item["offsets"]
+            text = item.get("text", "").strip()
+            if text:
+                entries.append({"start_ms": offsets["from"], "end_ms": offsets["to"], "text": text, "language": language(text), "source_chunk": None, "timestamp_source": "model"})
+    else:
+        import sherpa_onnx
+        if config["asr"] == "sensevoice_onnx":
+            recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=4, use_itn=True)
+        else:
+            recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=4)
+        x = samples(run / "canonical.wav")
+        previous_text = ""
+        for c in chunks:
+            stream = recognizer.create_stream()
+            sl = x[round(c["start_ms"] * 16):round(c["end_ms"] * 16)]
+            stream.accept_waveform(16000, sl)
+            recognizer.decode_stream(stream)
+            text = stream.result.text.strip()
+            for n in range(min(24, len(previous_text), len(text)), 1, -1):
+                if previous_text[-n:] == text[:n]:
+                    text = text[n:].lstrip()
+                    break
+            if text:
+                entries.append({"start_ms": c["core_start_ms"], "end_ms": c["core_end_ms"], "text": text, "language": language(text), "source_chunk": c["id"], "timestamp_source": "chunk_core_approximate"})
+                previous_text = text
+    if not entries:
+        raise DemoError("ASR_EMPTY", "VAD found speech but ASR returned no text")
+    dump(run / "asr_raw.json", {"schema_version": "1.0", "segments": entries})
+
+
+def timed_stage(run: Path, config: dict, paths: dict):
+    if config.get("timestamp_alignment", "qwen_forced_aligner" if config["asr"] == "qwen3_asr" else "passthrough") == "qwen_forced_aligner":
+        command([paths["desktop_python"]["path"], paths["desktop_worker"]["path"],
+                 "align", "--run", str(run), "--model-dir", str(Path(paths["aligner"]["path"]).parent)],
+                run / "logs/timestamp_alignment.log", timeout=3600)
+        raw = read(run / "asr_timed.json")
+    else:
+        raw = read(run / "asr_raw.json")
+    duration = read(run / "input.json")["duration_ms"]
+    for item in raw["segments"]:
+        if not (0 <= item["start_ms"] < item["end_ms"] <= duration):
+            raise DemoError("TIMESTAMPS_UNAVAILABLE", f"Invalid ASR time: {item}")
+    dump(run / "asr_timed.json", raw)
+
+
+def diarization_stage(run: Path, config: dict, paths: dict, num_speakers: int | None):
+    if config["diarization"] == "pyannote":
+        args = [paths["desktop_python"]["path"], paths["desktop_worker"]["path"],
+                "diarize", "--run", str(run),
+                "--model-dir", str(Path(paths["pyannote"]["path"]).parent)]
+        if num_speakers:
+            args.extend(["--num-speakers", str(num_speakers)])
+        command(args, run / "logs/diarization.log", timeout=3600)
+        return
+    if config["diarization"] != "sherpa_onnx":
+        raise DemoError("CONFIG_INVALID", f"Unknown diarization adapter: {config['diarization']}")
+    import sherpa_onnx
+    cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=paths["segmentation"]["path"], window_shift_ratio=0.1)),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=paths["embedding"]["path"]),
+        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=num_speakers or -1, threshold=float(config.get("speaker_threshold", 0.8))),
+        min_duration_on=0.3,
+        min_duration_off=0.5,
+    )
+    if not cfg.validate():
+        raise DemoError("MODEL_INVALID", "Speaker models failed validation")
+    sd = sherpa_onnx.OfflineSpeakerDiarization(cfg)
+    result = sd.process(samples(run / "canonical.wav")).sort_by_start_time()
+    duration = read(run / "input.json")["duration_ms"]
+    order = {}
+    for q in result:
+        order.setdefault(q.speaker, len(order) + 1)
+    turns = [{"start_ms": max(0, round(q.start * 1000)), "end_ms": min(duration, round(q.end * 1000)), "speaker_id": f"speaker_{order[q.speaker]}"} for q in result]
+    unique_count = len({x["speaker_id"] for x in turns})
+    dump(run / "speaker_turns.json", {"schema_version": "1.0", "turns": [x for x in turns if x["end_ms"] > x["start_ms"]], "speaker_count": unique_count, "uncertain": num_speakers is None and unique_count > 8, "num_speakers_hint": num_speakers, "cluster_threshold": float(config.get("speaker_threshold", 0.8))})
+
+
+def alignment_stage(run: Path):
+    from speaker_alignment import assign_speakers
+    raw = read(run / "asr_timed.json")["segments"]
+    speaker_result = read(run / "speaker_turns.json")
+    turns = speaker_result["turns"]
+    inp = read(run / "input.json")
+    segments = []
+    for i, r in enumerate(sorted(raw, key=lambda x: x["start_ms"])):
+        ids, status, flags = assign_speakers(r["start_ms"], r["end_ms"], turns,
+                                             speaker_result.get("uncertain", False))
+        if r.get("timestamp_source") == "chunk_core_approximate":
+            flags.append("timestamp_approximate")
+        if r.get("timestamp_source") == "forced_aligner_coarse":
+            flags.append("coarse_alignment")
+        segments.append({"id": f"seg_{i+1:04d}", "start_ms": r["start_ms"], "end_ms": r["end_ms"], "speaker_ids": ids, "speaker_status": status, "language": r["language"], "text": r["text"], "flags": flags})
+    obj = {"schema_version": "1.0", "input_sha256": inp["input_sha256"], "duration_ms": inp["duration_ms"], "segments": segments}
+    validate_transcript(obj)
+    dump(run / "transcript.json", obj)
+
+
+def validate_transcript(obj: dict):
+    duration = obj["duration_ms"]
+    ids = set()
+    for s in obj["segments"]:
+        if s["id"] in ids or not (0 <= s["start_ms"] < s["end_ms"] <= duration):
+            raise DemoError("TRANSCRIPT_SCHEMA_INVALID", "Duplicate ID or invalid time")
+        ids.add(s["id"])
+        n = len(s["speaker_ids"])
+        if (s["speaker_status"], n) not in {("unknown", 0), ("assigned", 1)} and not (s["speaker_status"] == "overlap" and n >= 2):
+            raise DemoError("TRANSCRIPT_SCHEMA_INVALID", "Speaker status inconsistent")
+        if not s["text"].strip():
+            raise DemoError("TRANSCRIPT_SCHEMA_INVALID", "Empty segment")
+
+
+def empty_minutes(lang: str):
+    langs = ["zh", "en"] if lang == "bilingual" else [lang]
+    return {"schema_version": "1.0", "status": "no_speech", "languages": langs, "abstract": [], "topics": [], "decisions": [], "action_items": [], "risks": [], "open_questions": [], "review_required": False}
+
+
+def json_from_text(text: str):
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    decoder = json.JSONDecoder()
+    candidates = []
+    for i, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text[i:])
+            if isinstance(value, dict) and ("abstract" in value or "action_items" in value):
+                candidates.append(value)
+        except json.JSONDecodeError:
+            continue
+    if not candidates:
+        raise DemoError("SUMMARY_SCHEMA_INVALID", "LLM returned no JSON")
+    return candidates[-1]
+
+
+def validate_minutes(obj: dict, transcript: dict, lang: str):
+    expected = ["zh", "en"] if lang == "bilingual" else [lang]
+    if obj.get("schema_version") != "1.0" or obj.get("languages") != expected or obj.get("status") != "draft":
+        raise DemoError("SUMMARY_SCHEMA_INVALID", "Top-level fields invalid")
+    if obj.get("review_required") is not True:
+        raise DemoError("SUMMARY_SCHEMA_INVALID", "review_required must be true")
+    valid_ids = {s["id"] for s in transcript["segments"]}
+    claim_ids = set()
+    for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions"):
+        if not isinstance(obj.get(key), list):
+            raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} must be array")
+        for item in obj[key]:
+            cid = item.get("claim_id")
+            if not isinstance(cid, str) or cid in claim_ids:
+                raise DemoError("SUMMARY_SCHEMA_INVALID", "claim_id missing/duplicate")
+            claim_ids.add(cid)
+            refs = item.get("segment_ids")
+            if not isinstance(refs, list) or not refs or len(refs) > 4 or any(x not in valid_ids for x in refs):
+                raise DemoError("EVIDENCE_REF_INVALID", f"{cid} needs 1–4 valid source segments")
+            texts = item.get("task_texts" if key == "action_items" else "texts")
+            if not isinstance(texts, dict) or set(texts) != set(expected) or any(not isinstance(v, str) or not v.strip() for v in texts.values()):
+                raise DemoError("SUMMARY_SCHEMA_INVALID", f"{cid} language fields invalid")
+            if key == "action_items":
+                for field in ("owner_text", "due_date_text", "due_date_iso"):
+                    if field not in item or item[field] is not None and not isinstance(item[field], str):
+                        raise DemoError("SUMMARY_SCHEMA_INVALID", f"{cid} {field} invalid")
+                if item["due_date_iso"]:
+                    try:
+                        date.fromisoformat(item["due_date_iso"])
+                    except ValueError as e:
+                        raise DemoError("SUMMARY_SCHEMA_INVALID", f"{cid} due_date_iso must be YYYY-MM-DD") from e
+                    if not item["due_date_text"]:
+                        raise DemoError("SUMMARY_SCHEMA_INVALID", f"{cid} ISO date has no source expression")
+
+
+def filter_unconfirmed_claims(minutes: dict, transcript: dict) -> list[str]:
+    by_id = {s["id"]: s["text"] for s in transcript["segments"]}
+    warnings = []
+    patterns = {
+        "decisions": re.compile(r"决定|确定|同意|通过|拍板|定了|已定|decided|agreed|approved", re.I),
+        "action_items": re.compile(r"负责|安排.{0,12}(做|完成|提交|确认|核对)|请.{0,12}(做|完成|提交|确认|核对)|(?:需要|必须|要).{0,15}(完成|提交|确认|核对|整理|提供)|(?:下周|明天|今天).{0,15}(完成|提交|确认|核对)|assigned|will complete|need to submit", re.I),
+    }
+    for kind, pattern in patterns.items():
+        retained = []
+        for item in minutes[kind]:
+            source = " ".join(by_id[x] for x in item["segment_ids"])
+            if pattern.search(source):
+                retained.append(item)
+            else:
+                warnings.append(f'{item["claim_id"]}: {kind} lacked an explicit commitment cue; candidate omitted')
+        minutes[kind] = retained
+    if warnings:
+        minutes["filter_warnings"] = warnings
+    return warnings
+
+
+def filter_fragment_abstracts(minutes: dict, transcript: dict) -> list[str]:
+    """Do not turn an isolated short ASR fragment into a meeting-level summary."""
+    if len(transcript["segments"]) <= 10:
+        return []
+    by_id = {s["id"]: s["text"] for s in transcript["segments"]}
+    kept = []
+    warnings = []
+    for item in minutes["abstract"]:
+        refs = item["segment_ids"]
+        if len(refs) == 1 and len(by_id[refs[0]].strip()) < 30:
+            warnings.append(f'{item["claim_id"]}: isolated short ASR fragment omitted from abstract')
+        else:
+            kept.append(item)
+    minutes["abstract"] = kept
+    if warnings:
+        minutes.setdefault("filter_warnings", []).extend(warnings)
+    return warnings
+
+
+def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date: str | None, timezone: str | None):
+    from summary_grammar import grammar as summary_grammar
+    transcript = read(run / "transcript.json")
+    if not transcript["segments"]:
+        dump(run / "minutes.json", empty_minutes(lang))
+        return
+    lines = [f'{s["id"]} [{s["start_ms"]}-{s["end_ms"]} ms] {",".join(s["speaker_ids"]) or "unknown"}: {s["text"]}' for s in transcript["segments"]]
+    # A short source window keeps each model invocation inside the CPU context budget.
+    groups = []
+    current = []
+    size = 0
+    window_chars = int(config.get("summary_window_chars", 1400 if config["summary"] == "llama_cpp_mobile" else 4000))
+    for line in lines:
+        if current and size + len(line) > window_chars:
+            groups.append(current)
+            current, size = [], 0
+        current.append(line)
+        size += len(line)
+    if current:
+        groups.append(current)
+    merged = empty_minutes(lang)
+    merged["status"] = "draft"
+    merged["review_required"] = True
+    claim_no = 0
+    def generate(prompt_text: str, label: str, allowed_ids: set[str], token_limit: int | None = None) -> dict:
+        grammar_path = run / "raw" / f"{label}.gbnf"
+        grammar_path.parent.mkdir(exist_ok=True)
+        grammar_path.write_text(summary_grammar(merged["languages"], sorted(allowed_ids)), encoding="utf-8")
+        chat_prompt = "<|im_start|>user\n" + prompt_text + "<|im_end|>\n<|im_start|>assistant\n"
+        if config["summary"] == "llama_cpp_mobile":
+            chat_prompt += "<think>\n\n</think>\n"
+        max_tokens = int(token_limit or config.get("summary_max_tokens", 1000 if config["summary"] == "llama_cpp_mobile" else 1200))
+        args = [paths["summary_runtime"]["path"], "-m", paths["summary"]["path"], "-p", chat_prompt, "-n", str(max_tokens), "-c", "8192", "-t", "4", "--temp", "0", "--no-display-prompt", "-no-cnv", "--grammar-file", str(grammar_path), "-ngl", "0"]
+        p = command(args, run / "logs" / f"{label}.log", timeout=1800)
+        raw_path = run / "raw" / f"{label}.txt"
+        raw_path.parent.mkdir(exist_ok=True)
+        raw_path.write_text(p.stdout, encoding="utf-8")
+        return json_from_text(p.stdout)
+    def checked_candidate(prompt_text: str, label: str, allowed_ids: set[str], attempts: int = 2,
+                          token_limit: int | None = None) -> dict:
+        problem = ""
+        for attempt in range(attempts):
+            try:
+                candidate = generate(prompt_text + problem, label + (f"_retry{attempt}" if attempt else ""), allowed_ids, token_limit)
+                provisional = empty_minutes(lang)
+                provisional["status"], provisional["review_required"] = "draft", True
+                seq = 0
+                for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions"):
+                    values = candidate.get(key)
+                    if not isinstance(values, list):
+                        raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} must be an array")
+                    for item in values:
+                        if not isinstance(item, dict):
+                            raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} item must be an object")
+                        if not set(item.get("segment_ids", [])) <= allowed_ids:
+                            raise DemoError("EVIDENCE_REF_INVALID", f"{key} cited a segment outside its source window")
+                        seq += 1
+                        provisional[key].append({**item, "claim_id": f"claim_{seq:04d}"})
+                validate_minutes(provisional, transcript, lang)
+                return candidate
+            except DemoError as e:
+                if attempt + 1 == attempts:
+                    raise
+                problem = f"\nYour prior JSON failed validation: {e.code}: {e}. Valid segment IDs: {', '.join(sorted(allowed_ids))}. Correct the structure and references; return the complete object again."
+        raise DemoError("SUMMARY_SCHEMA_INVALID", "Repair exhausted")
+    for idx, group in enumerate(groups):
+        group_ids = {line.split(" ", 1)[0] for line in group}
+        prompt = (
+            "You are writing cautious meeting minutes from ASR, which may contain errors. /no_think "
+            "Return ONLY one valid JSON object, no markdown, no commentary. Do not invent decisions, owners or dates. "
+            "Every item must cite one to four of the most direct segment_ids from the input; never cite the whole recording. Empty arrays are allowed. "
+            f"Languages required: {','.join(merged['languages'])}. "
+            "Schema: {\"abstract\":[{\"texts\":{\"zh\":\"...\",\"en\":\"...\"},\"segment_ids\":[\"seg_0001\"]}],"
+            "\"topics\":[],\"decisions\":[],\"action_items\":[{\"task_texts\":{\"zh\":\"...\",\"en\":\"...\"},"
+            "\"owner_text\":null,\"due_date_text\":null,\"due_date_iso\":null,\"segment_ids\":[\"seg_0001\"]}],"
+            "\"risks\":[],\"open_questions\":[]}. "
+            "For single language omit the other language key. "
+            "An action item requires an explicit commitment or assignment. Questions, suggestions and described tender scope are not action items. "
+            "A decision requires explicit agreement; discussion or speculation is not a decision. Prefer empty arrays to unsupported claims. "
+            "Do not create abstract items from filler words, short acknowledgements, or unclear ASR fragments. "
+            "Use null for unstated owner or due date. "
+            f"Meeting date: {meeting_date or 'not supplied'}; timezone: {timezone or 'not supplied'}; "
+            "do not resolve relative dates without both.\nSOURCE:\n" + "\n".join(group) + "\nJSON:"
+        )
+        prompt = prompt.replace("seg_0001", sorted(group_ids)[0])
+        candidate = checked_candidate(prompt, f"summary_{idx+1:03d}", group_ids)
+        for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions"):
+            for item in candidate.get(key, []):
+                claim_no += 1
+                item["claim_id"] = f"claim_{claim_no:04d}"
+                merged[key].append(item)
+    if len(groups) > 1:
+        validate_minutes(merged, transcript, lang)
+        source_refs = {sid for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions") for item in merged[key] for sid in item["segment_ids"]}
+        if not source_refs:
+            merged["merge_warnings"] = ["No factual claims were produced by chunk summaries"]
+        else:
+            merge_prompt = (
+            "Merge the following provisional meeting minute items into a concise global version. /no_think "
+            "Return ONLY one valid JSON object with arrays abstract, topics, decisions, action_items, risks, open_questions. "
+            "Deduplicate repeated claims. Keep only facts already present in the provisional items; do not create new facts, owners or dates. "
+            "Each surviving item must keep one to four of its most direct original segment_ids. "
+            "Claim items use {texts:{zh:string,en:string},segment_ids:[string]}; "
+            "action items use {task_texts:{zh:string,en:string},owner_text:string|null,due_date_text:string|null,due_date_iso:string|null,segment_ids:[string]}. "
+            f"Languages: {','.join(merged['languages'])}; omit other language keys.\nPROVISIONAL:\n"
+            + json.dumps({k: merged[k] for k in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions")}, ensure_ascii=False)
+            + "\nJSON:"
+        )
+            try:
+                global_candidate = checked_candidate(merge_prompt, "summary_global", source_refs,
+                                                     attempts=1,
+                                                     token_limit=int(config.get("summary_global_max_tokens", 1800)))
+            except DemoError as e:
+                merged.setdefault("merge_warnings", []).append(
+                    f"Global merge failed validation ({e.code}); retained validated chunk summaries")
+            else:
+                result = empty_minutes(lang)
+                result["status"], result["review_required"] = "draft", True
+                claim_no = 0
+                for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions"):
+                    for item in global_candidate.get(key, []):
+                        claim_no += 1
+                        item["claim_id"] = f"claim_{claim_no:04d}"
+                        result[key].append(item)
+                final_refs = {sid for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions") for item in result[key] for sid in item["segment_ids"]}
+                if len(final_refs & source_refs) / len(source_refs) < 0.7:
+                    merged.setdefault("merge_warnings", []).append("Global merge dropped most cited source regions; retained validated chunk summaries")
+                else:
+                    merged = result
+    validate_minutes(merged, transcript, lang)
+    filter_unconfirmed_claims(merged, transcript)
+    filter_fragment_abstracts(merged, transcript)
+    validate_minutes(merged, transcript, lang)
+    if not any(merged[k] for k in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions")):
+        merged.setdefault("merge_warnings", []).append("Speech was transcribed but the summary model produced no supported claims")
+    dump(run / "minutes.json", merged)
+
+
+def stamp(ms: int) -> str:
+    seconds, millis = divmod(ms, 1000)
+    hours, rem = divmod(seconds, 3600)
+    minutes, sec = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{sec:02d}.{millis:03d}"
+
+
+def export(run: Path, out: Path, manifest: dict):
+    from readable_transcript import build_turns, display_text
+
+    if public_files(manifest) != PUBLIC_FILES_V2:
+        raise DemoError("OUTPUT_CONTRACT_UNSUPPORTED", "New exports require the three-document contract")
+    tr = read(run / "transcript.json")
+    mi = read(run / "minutes.json")
+    validate_transcript(tr)
+    if mi["status"] != "no_speech":
+        validate_minutes(mi, tr, manifest["summary_lang"])
+    meta = f'录音：{Path(manifest["input"]).name}  \n时长：{stamp(tr["duration_ms"])}  \n方案：{manifest["pipeline"]} / {manifest["target"]} / {manifest["config_id"]}'
+    transcript = ["# 会议原始文档", "", "自动转写，待人工核对。", "", meta, ""]
+    uncertain = [s["id"] for s in tr["segments"] if s["speaker_status"] == "unknown"]
+    approximate = [s["id"] for s in tr["segments"] if "timestamp_approximate" in s["flags"]]
+    if uncertain:
+        transcript += [f"说话人归属待核对：{len(uncertain)} 段；各段以“说话人未知”标示。", ""]
+    if approximate:
+        transcript += [f"分块近似时间边界：{len(approximate)} 段，需人工核对原录音；详细标记见内部 transcript.json。", ""]
+    if not tr["segments"]:
+        transcript += ["未检测到语音，无转写段。"]
+    for s in tr["segments"]:
+        people = ", ".join(s["speaker_ids"]) or "说话人未知"
+        transcript += [f'<a id="{s["id"]}"></a>', f'[{stamp(s["start_ms"])}–{stamp(s["end_ms"])}] {people} · {s["id"]}', "", s["text"], ""]
+    readable = ["# 会议连续发言稿", "", "自动转写整理，待人工核对；保留原语言与时间顺序，未生成摘要。", "", meta, ""]
+    if uncertain:
+        readable += [f"说话人归属待核对：{len(uncertain)} 段；未知与重叠发言不跨段合并。", ""]
+    if approximate:
+        readable += [f"分块近似时间边界：{len(approximate)} 段，需人工核对原录音。", ""]
+    if not tr["segments"]:
+        readable += ["未检测到语音，无连续发言。"]
+    turns = build_turns(tr["segments"])
+    source_ids = [s["id"] for turn in turns for s in turn["sources"]]
+    if source_ids != [s["id"] for s in tr["segments"]]:
+        raise DemoError("EXPORT_INVALID", "Readable transcript lost or duplicated source segments")
+    for turn in turns:
+        if turn["speaker_status"] == "unknown":
+            people = "说话人未知"
+        elif turn["speaker_status"] == "overlap":
+            people = ", ".join(turn["speaker_ids"]) + "（多人重叠，文字归属待核对）"
+        else:
+            people = turn["speaker_ids"][0]
+        sources = ", ".join(f'[{s["id"]}](./meeting_transcript.md#{s["id"]})' for s in turn["sources"])
+        flags = {flag for s in turn["sources"] for flag in s["flags"]}
+        caution = " · 时间边界近似，待核对" if "timestamp_approximate" in flags or "coarse_alignment" in flags else ""
+        readable += [f'[{stamp(turn["start_ms"])}–{stamp(turn["end_ms"])}] {people} · 来源：{sources}{caution}', "", display_text(turn["sources"]), ""]
+    minutes = ["# 会议纪要总结文档", "", "自动生成·待人工复核。", "", meta, ""]
+    if uncertain:
+        minutes += [f"说话人归属待核对：{len(uncertain)} 段；请查看原始文档对应段落。", ""]
+    if approximate:
+        minutes += [f"引用中有 {len(approximate)} 段仅具分块近似时间边界，需核对原录音。", ""]
+    if mi.get("filter_warnings"):
+        minutes += ["已略过缺少明确证据或仅来自短语音碎片的候选条目；请核对原文。", ""]
+    if mi.get("merge_warnings"):
+        minutes += ["全局合并遗漏了多个来源区间，已保留各分块纪要；请人工检查重复与遗漏。", ""]
+    if mi["status"] == "no_speech":
+        minutes += ["未检测到语音，未生成会议纪要。"]
+    else:
+        by_id = {s["id"]: s for s in tr["segments"]}
+        for key, heading in (("abstract", "摘要 / Abstract"), ("topics", "主题 / Topics"), ("decisions", "已确认决定 / Decisions"), ("action_items", "待办 / Action items"), ("risks", "风险 / Risks"), ("open_questions", "未决问题 / Open questions")):
+            minutes += ["## " + heading, ""]
+            if not mi[key]:
+                minutes += ["未提及 / None", ""]
+            for item in mi[key]:
+                texts = item.get("texts", item.get("task_texts"))
+                minutes.append("- " + " / ".join(texts[x].replace("\n", " ") for x in mi["languages"]))
+                if key == "action_items":
+                    minutes.append(f'  - 负责人 / Owner：{item["owner_text"] or "未提及"}')
+                    minutes.append(f'  - 期限 / Due：{item["due_date_text"] or "未提及"}')
+                refs = []
+                for sid in item["segment_ids"]:
+                    s = by_id[sid]
+                    refs.append(f'[{sid} · {stamp(s["start_ms"])}–{stamp(s["end_ms"])}](./meeting_transcript.md#{sid})')
+                minutes += ["  - 证据 / Evidence：" + ", ".join(refs), ""]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        raise DemoError("OUTPUT_EXISTS", str(out))
+    with tempfile.TemporaryDirectory(prefix=".meeting-export-", dir=out.parent) as d:
+        tmp = Path(d)
+        (tmp / "meeting_transcript.md").write_text("\n".join(transcript) + "\n", encoding="utf-8")
+        (tmp / "meeting_readable_transcript.md").write_text("\n".join(readable) + "\n", encoding="utf-8")
+        (tmp / "meeting_minutes.md").write_text("\n".join(minutes) + "\n", encoding="utf-8")
+        if {p.name for p in tmp.iterdir()} != set(PUBLIC_FILES_V2):
+            raise DemoError("EXPORT_INVALID", "Output document set mismatch")
+        for file in tmp.iterdir():
+            if not file.read_text(encoding="utf-8").strip():
+                raise DemoError("EXPORT_INVALID", str(file))
+        hashes = {p.name: digest(p) for p in tmp.iterdir()}
+        tmp.rename(out)
+    if {p.name: digest(p) for p in out.iterdir()} != hashes:
+        raise DemoError("EXPORT_INVALID", "Output hash mismatch")
+    return hashes
+
+
+def cli():
+    parser = argparse.ArgumentParser(description="Offline recording to transcript and minutes")
+    parser.add_argument("--setup", action="store_true")
+    parser.add_argument("--pipeline", choices=("mobile", "desktop"))
+    parser.add_argument("--input")
+    parser.add_argument("--target", choices=("host", "android"))
+    parser.add_argument("--output-dir")
+    parser.add_argument("--config")
+    parser.add_argument("--summary-lang", choices=("zh", "en", "bilingual"), default="bilingual")
+    parser.add_argument("--meeting-date")
+    parser.add_argument("--timezone")
+    parser.add_argument("--num-speakers", type=int, help="Exact count of distinguishable voices in the recording (1–8), including audible background speakers; omit for automatic estimation")
+    parser.add_argument("--resume")
+    args = parser.parse_args()
+    configs = read(LOCK)["configs"]
+    if args.setup:
+        for cid, cfg in configs.items():
+            try:
+                preflight(cfg, args.target or active_target())
+                status = "ready"
+            except DemoError as e:
+                status = f"{e.code}: {e}"
+            print(f"{cid}: {status}")
+        return 0
+    if args.resume:
+        run = Path(args.resume).expanduser().resolve()
+        manifest = read(run / "run_manifest.json")
+        if any((args.pipeline, args.input, args.output_dir, args.config)):
+            raise DemoError("RESUME_ARGUMENT_CONFLICT", "--resume does not accept pipeline/input/output-dir/config")
+        args.pipeline, args.input, args.output_dir, args.config = (manifest[k] for k in ("pipeline", "input", "output_dir", "config_id"))
+        args.target = manifest["target"]
+        args.summary_lang = manifest["summary_lang"]
+        args.meeting_date = manifest.get("meeting_date")
+        args.timezone = manifest.get("timezone")
+        args.num_speakers = manifest.get("num_speakers")
+    else:
+        if not args.pipeline or not args.input or not args.output_dir:
+            parser.error("--pipeline, --input and --output-dir are required")
+        run = None
+    cid = args.config or ("mobile-v1" if args.pipeline == "mobile" else "desktop-qwen-v1")
+    cfg = configs.get(cid)
+    if cfg is None or cfg["pipeline"] != args.pipeline:
+        raise DemoError("CONFIG_INVALID", f"{cid} is unavailable for {args.pipeline}")
+    target = args.target or active_target()
+    if args.meeting_date:
+        try:
+            date.fromisoformat(args.meeting_date)
+        except ValueError as e:
+            raise DemoError("DATE_INVALID", "Use YYYY-MM-DD") from e
+    if args.num_speakers is not None and not 1 <= args.num_speakers <= 8:
+        raise DemoError("SPEAKER_COUNT_INVALID", "--num-speakers must be 1–8")
+    inp = Path(args.input).expanduser().resolve()
+    if not inp.is_file():
+        raise DemoError("INPUT_INVALID", f"Not a readable file: {inp}")
+    out = Path(args.output_dir).expanduser().resolve()
+    if not args.resume and out.exists():
+        raise DemoError("OUTPUT_EXISTS", str(out))
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=out.parent):
+            pass
+    except OSError as e:
+        raise DemoError("OUTPUT_NOT_WRITABLE", f"{out.parent}: {e}") from e
+    assets = preflight(cfg, target)
+    input_hash = digest(inp)
+    if run is None:
+        run = ROOT / "runs" / input_hash[:12] / args.pipeline / target / (time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8])
+        run.mkdir(parents=True)
+        manifest = {"schema_version": "1.0", "output_contract_version": 2, "status": "preflight", "pipeline": args.pipeline, "target": target, "config_id": cid, "config_snapshot": cfg, "orchestrator_sha256": digest(Path(__file__)), "readable_renderer_sha256": digest(ROOT / "src/readable_transcript.py"), "input": str(inp), "input_sha256": input_hash, "output_dir": str(out), "summary_lang": args.summary_lang, "meeting_date": args.meeting_date, "timezone": args.timezone, "num_speakers": args.num_speakers, "assets": assets, "stages": {x: "pending" for x in STAGES}, "started_at": time.time(), "host": platform.platform()}
+        dump(run / "run_manifest.json", manifest)
+    else:
+        completed_export = manifest["status"] in ("completed", "completed_with_warnings", "completed_no_speech") and manifest["stages"]["export"] == "completed"
+        if manifest["input_sha256"] != input_hash or manifest["assets"] != assets or manifest["target"] != target or manifest.get("config_snapshot") != cfg:
+            raise DemoError("RESUME_MISMATCH", "Input/model/runtime changed; start a new run")
+        if not completed_export and (manifest.get("orchestrator_sha256") != digest(Path(__file__)) or manifest.get("readable_renderer_sha256") != digest(ROOT / "src/readable_transcript.py")):
+            raise DemoError("RESUME_MISMATCH", "Orchestrator or renderer changed during unfinished run; start a new run")
+        for stage in STAGES[:-1]:
+            if manifest["stages"][stage] == "completed":
+                recorded = manifest.get("artifact_hashes", {}).get(stage, {})
+                if not recorded or set(recorded) != set(ARTIFACTS[stage]):
+                    raise DemoError("RESUME_MISMATCH", f"Committed hashes missing: {stage}")
+                if any(not (run / file).exists() or digest(run / file) != sha for file, sha in recorded.items()):
+                    raise DemoError("RESUME_MISMATCH", f"Committed artifact changed: {stage}")
+        if completed_export:
+            names = public_files(manifest)
+            if not out.is_dir() or {p.name for p in out.iterdir()} != set(names) or manifest.get("output_hashes") != {n: digest(out / n) for n in names if (out / n).is_file()}:
+                raise DemoError("EXPORT_INVALID", "Committed user documents changed or missing")
+            print(f"pipeline={args.pipeline} target={target} config_id={cid} status={manifest['status']}")
+            print(f"transcript={out / 'meeting_transcript.md'}")
+            if "meeting_readable_transcript.md" in names:
+                print(f"readable_transcript={out / 'meeting_readable_transcript.md'}")
+            print(f"minutes={out / 'meeting_minutes.md'}")
+            print(f"run_dir={run}")
+            return 0
+    operations = {
+        "input": lambda: normalize(inp, run),
+        "vad": lambda: vad_stage(run, assets),
+        "asr": lambda: asr_stage(run, cfg, assets),
+        "timestamp_alignment": lambda: timed_stage(run, cfg, assets),
+        "diarization": lambda: diarization_stage(run, cfg, assets, args.num_speakers),
+        "alignment": lambda: alignment_stage(run),
+        "summary": lambda: summary_stage(run, cfg, assets, args.summary_lang, args.meeting_date, args.timezone),
+    }
+    try:
+        manifest["status"] = "running"
+        dump(run / "run_manifest.json", manifest)
+        for stage, func in operations.items():
+            if manifest["stages"][stage] == "completed":
+                continue
+            manifest["stages"][stage] = "running"
+            dump(run / "run_manifest.json", manifest)
+            started = time.monotonic()
+            func()
+            manifest.setdefault("artifact_hashes", {})[stage] = {file: digest(run / file) for file in ARTIFACTS[stage]}
+            manifest["stages"][stage] = "completed"
+            manifest.setdefault("stage_seconds", {})[stage] = round(time.monotonic() - started, 3)
+            dump(run / "run_manifest.json", manifest)
+            print(f"stage={stage} completed", file=sys.stderr, flush=True)
+        if out.exists() and manifest["stages"]["export"] == "completed":
+            names = public_files(manifest)
+            if {p.name for p in out.iterdir()} != set(names) or manifest.get("output_hashes") != {n: digest(out / n) for n in names if (out / n).is_file()}:
+                raise DemoError("EXPORT_INVALID", "Committed user documents changed or missing")
+        if out.exists() and manifest["stages"]["export"] != "completed":
+            names = public_files(manifest)
+            if set(p.name for p in out.iterdir()) != set(names):
+                raise DemoError("OUTPUT_EXISTS", f"Partial/foreign output at {out}")
+            probe_out = out.parent / (".export-probe-" + uuid.uuid4().hex)
+            try:
+                expected = export(run, probe_out, manifest)
+                actual = {n: digest(out / n) for n in names}
+                if actual != expected:
+                    raise DemoError("OUTPUT_EXISTS", f"Output does not match current run: {out}")
+                manifest["output_hashes"] = actual
+                manifest["stages"]["export"] = "completed"
+            finally:
+                if probe_out.exists():
+                    shutil.rmtree(probe_out)
+        if manifest["stages"]["export"] != "completed":
+            manifest["output_hashes"] = export(run, out, manifest)
+            manifest["stages"]["export"] = "completed"
+        tr = read(run / "transcript.json")
+        mi = read(run / "minutes.json")
+        manifest["status"] = "completed_no_speech" if not tr["segments"] else "completed_with_warnings" if any(s["speaker_status"] == "unknown" or "timestamp_approximate" in s["flags"] for s in tr["segments"]) or mi.get("filter_warnings") or mi.get("merge_warnings") else "completed"
+        manifest["finished_at"] = time.time()
+        dump(run / "run_manifest.json", manifest)
+        unit = 1 if sys.platform == "darwin" else 1024
+        active_seconds = sum(manifest["stage_seconds"].values())
+        dump(run / "metrics.json", {"schema_version": "1.0", "audio_seconds": tr["duration_ms"] / 1000, "processing_seconds": round(active_seconds, 3), "rtf": round(active_seconds / (tr["duration_ms"] / 1000), 3), "stage_seconds": manifest["stage_seconds"], "segments": len(tr["segments"]), "peak_self_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit, "peak_child_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * unit, "run_disk_bytes": sum(p.stat().st_size for p in run.rglob("*") if p.is_file()), "user_output_bytes": sum(p.stat().st_size for p in out.iterdir() if p.is_file())})
+        print(f"pipeline={args.pipeline} target={target} config_id={cid} status={manifest['status']}")
+        print(f"transcript={out / 'meeting_transcript.md'}")
+        print(f"readable_transcript={out / 'meeting_readable_transcript.md'}")
+        print(f"minutes={out / 'meeting_minutes.md'}")
+        print(f"run_dir={run}")
+        return 0
+    except Exception as e:
+        manifest["status"] = "failed"
+        manifest["error"] = {"code": e.code if isinstance(e, DemoError) else "UNEXPECTED", "message": str(e)}
+        dump(run / "run_manifest.json", manifest)
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(cli())
+    except DemoError as e:
+        print(f"{e.code}: {e}", file=sys.stderr)
+        sys.exit(2)

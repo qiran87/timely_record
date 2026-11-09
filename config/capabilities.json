@@ -1,0 +1,76 @@
+{
+  "schema_version": "1.0",
+  "targets": {
+    "host": {
+      "platform": "macOS x86_64 development host",
+      "configs": [
+        "mobile-v1",
+        "mobile-sensevoice-v1",
+        "mobile-firered-ctc-v1",
+        "desktop-cpu-v1",
+        "desktop-sensevoice-qwen4-v1",
+        "desktop-sensevoice-aligned-pyannote-qwen4-v1"
+      ]
+    },
+    "android": {
+      "platform": "Termux arm64 planned; not built or tested in S0-S3",
+      "configs": []
+    }
+  },
+  "adapters": {
+    "whisper_cpp": {
+      "capability": "asr",
+      "timestamp_precision": "model_segment",
+      "language": [
+        "zh",
+        "en",
+        "mixed"
+      ]
+    },
+    "sensevoice_onnx": {
+      "capability": "asr",
+      "timestamp_precision": "approximate_chunk_core",
+      "language": [
+        "zh",
+        "en",
+        "mixed"
+      ]
+    },
+    "firered_ctc_onnx": {
+      "capability": "asr",
+      "timestamp_precision": "approximate_chunk_core",
+      "language": [
+        "zh",
+        "en",
+        "mixed"
+      ]
+    },
+    "sherpa_onnx": {
+      "capability": "diarization",
+      "speaker_count": "auto or explicit 1..8",
+      "auto_count_quality": "not accepted on current recording"
+    },
+    "llama_cpp_mobile": {
+      "capability": "summary",
+      "format": "GBNF-constrained JSON",
+      "quality": "human review required"
+    },
+    "llama_cpp_desktop": {
+      "capability": "summary",
+      "format": "GBNF-constrained JSON",
+      "quality": "human review required"
+    },
+    "qwen3_asr": {
+      "capability": "asr",
+      "status": "weights and Intel dependencies load; 11.5-second CPU inference did not finish within 8 minutes; desktop-qwen-v1 disabled"
+    },
+    "qwen_forced_aligner": {
+      "capability": "timestamp_alignment",
+      "status": "short Chinese inference passed; 217-second recording split into 81 timed spans in first integration run"
+    },
+    "pyannote": {
+      "capability": "diarization",
+      "status": "offline short and 217-second recording inference passed; auto speaker count 3 on current recording, unlabelled"
+    }
+  }
+}

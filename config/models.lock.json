@@ -1,0 +1,137 @@
+{
+  "schema_version": "1.0",
+  "configs": {
+    "mobile-v1": {
+      "pipeline": "mobile",
+      "asr": "whisper_cpp",
+      "diarization": "sherpa_onnx",
+      "summary": "llama_cpp_mobile",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion",
+        "asr": "model_store/mobile/whisper-small/ggml-small.bin",
+        "asr_runtime": "deps_store/build/whisper/bin/whisper-cli",
+        "summary": "model_store/mobile/summary-q4/Qwen3-1.7B-Q4_K_M.gguf"
+      },
+      "speaker_threshold": 0.8,
+      "summary_window_chars": 1400,
+      "summary_max_tokens": 1000
+    },
+    "mobile-sensevoice-v1": {
+      "pipeline": "mobile",
+      "asr": "sensevoice_onnx",
+      "diarization": "sherpa_onnx",
+      "summary": "llama_cpp_mobile",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion",
+        "asr": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+        "asr_tokens": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
+        "summary": "model_store/mobile/summary-q4/Qwen3-1.7B-Q4_K_M.gguf"
+      },
+      "speaker_threshold": 0.8,
+      "summary_window_chars": 1400,
+      "summary_max_tokens": 1000
+    },
+    "mobile-firered-ctc-v1": {
+      "pipeline": "mobile",
+      "asr": "firered_ctc_onnx",
+      "diarization": "sherpa_onnx",
+      "summary": "llama_cpp_mobile",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion",
+        "asr": "model_store/mobile/asr-firered-ctc/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25/model.int8.onnx",
+        "asr_tokens": "model_store/mobile/asr-firered-ctc/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25/tokens.txt",
+        "summary": "model_store/mobile/summary-q4/Qwen3-1.7B-Q4_K_M.gguf"
+      },
+      "speaker_threshold": 0.8,
+      "summary_window_chars": 1400,
+      "summary_max_tokens": 1000
+    },
+    "desktop-cpu-v1": {
+      "pipeline": "desktop",
+      "asr": "whisper_cpp",
+      "diarization": "sherpa_onnx",
+      "summary": "llama_cpp_desktop",
+      "note": "Host CPU diagnostic fallback; not desktop-qwen-v1",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion",
+        "asr": "model_store/mobile/whisper-small/ggml-small.bin",
+        "asr_runtime": "deps_store/build/whisper/bin/whisper-cli",
+        "summary": "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+      },
+      "speaker_threshold": 0.8,
+      "summary_window_chars": 4000,
+      "summary_max_tokens": 1200
+    },
+    "desktop-qwen-v1": {
+      "pipeline": "desktop",
+      "asr": "qwen3_asr",
+      "diarization": "pyannote",
+      "summary": "llama_cpp_desktop",
+      "status": "cpu_feasibility_blocked",
+      "asr_max_new_tokens": 128,
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion",
+        "asr": "model_store/desktop/asr-qwen3-1.7b/model.safetensors.index.json",
+        "aligner": "model_store/desktop/aligner-qwen3-0.6b/model.safetensors",
+        "pyannote": "model_store/desktop/pyannote-community-1/config.yaml",
+        "summary": "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+      },
+      "summary_window_chars": 4000,
+      "summary_max_tokens": 1200
+    },
+    "desktop-sensevoice-qwen4-v1": {
+      "pipeline": "desktop",
+      "asr": "sensevoice_onnx",
+      "diarization": "sherpa_onnx",
+      "summary": "llama_cpp_desktop",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "segmentation": "model_store/mobile/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+        "embedding": "model_store/mobile/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion",
+        "asr": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+        "asr_tokens": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
+        "summary": "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+      },
+      "speaker_threshold": 0.8,
+      "summary_window_chars": 4000,
+      "summary_max_tokens": 1200,
+      "note": "CPU diagnostic Chinese ASR + larger summarizer; not desktop-qwen-v1"
+    },
+    "desktop-sensevoice-aligned-pyannote-qwen4-v1": {
+      "pipeline": "desktop",
+      "asr": "sensevoice_onnx",
+      "timestamp_alignment": "qwen_forced_aligner",
+      "diarization": "pyannote",
+      "summary": "llama_cpp_desktop",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "asr": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+        "asr_tokens": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
+        "aligner": "model_store/desktop/aligner-qwen3-0.6b/model.safetensors",
+        "pyannote": "model_store/desktop/pyannote-community-1/config.yaml",
+        "summary": "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion"
+      },
+      "summary_window_chars": 4000,
+      "summary_max_tokens": 1200,
+      "summary_global_max_tokens": 1800,
+      "note": "Intel CPU fallback: SenseVoice ASR, Qwen forced alignment, pyannote speaker, Qwen4 summary; Qwen ASR 1.7B timed out on 11.5 s probe"
+    }
+  }
+}

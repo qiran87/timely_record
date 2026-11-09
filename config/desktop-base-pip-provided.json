@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "source": "fresh offline conda install from desktop-conda-osx64-py311-candidate-explicit.txt",
+  "packages": {
+    "torch": "2.8.0",
+    "torchaudio": "2.8.0",
+    "torchcodec": "0.8.1",
+    "filelock": "4.2.9",
+    "fsspec": "2026.9.0",
+    "jinja2": "3.1.6",
+    "markupsafe": "3.0.4",
+    "packaging": "26.3",
+    "six": "1.17.0",
+    "typing-extensions": "4.16.0"
+  }
+}
