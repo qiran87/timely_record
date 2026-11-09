@@ -7,17 +7,23 @@ import hashlib
 import json
 import os
 import platform
+from pathlib import PurePosixPath
 import re
-import resource
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import wave
 from datetime import date
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # Windows has no resource module.
+    resource = None
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "config/models.lock.json"
@@ -34,6 +40,7 @@ ARTIFACTS = {
 }
 PUBLIC_FILES_V1 = ("meeting_transcript.md", "meeting_minutes.md")
 PUBLIC_FILES_V2 = ("meeting_transcript.md", "meeting_readable_transcript.md", "meeting_minutes.md")
+CORE_VERSION = "0.1.0-dev"
 
 
 def public_files(manifest: dict) -> tuple[str, ...]:
@@ -72,14 +79,53 @@ def read(path: Path):
 
 def command(args: list[str], log: Path | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
     try:
-        p = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout = bytearray()
+        stderr = bytearray()
+        oversized = threading.Event()
+
+        def drain(stream, target, limit, tail=False):
+            try:
+                while chunk := stream.read(65536):
+                    if tail:
+                        target.extend(chunk)
+                        del target[:-limit]
+                    else:
+                        room = limit + 1 - len(target)
+                        if room > 0:
+                            target.extend(chunk[:room])
+                        if len(target) > limit:
+                            oversized.set()
+                            process.kill()
+            except (OSError, ValueError, ProcessLookupError):
+                pass
+
+        readers = [threading.Thread(target=drain, args=(process.stdout, stdout, 1024 * 1024), daemon=True),
+                   threading.Thread(target=drain, args=(process.stderr, stderr, 8192, True), daemon=True)]
+        for reader in readers:
+            reader.start()
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            process.kill()
+            process.wait()
+            raise DemoError("TIMEOUT", "Command exceeded time limit: " + Path(args[0]).name) from e
+        finally:
+            for reader in readers:
+                reader.join(timeout=5)
+            process.stdout.close()
+            process.stderr.close()
+        if oversized.is_set():
+            raise DemoError("STAGE_OUTPUT_TOO_LARGE", "Command output exceeded 1 MiB")
+        p = subprocess.CompletedProcess(args, process.returncode,
+                                        stdout.decode("utf-8", errors="replace"),
+                                        stderr.decode("utf-8", errors="replace"))
     except FileNotFoundError as e:
         raise DemoError("TOOL_MISSING", str(e)) from e
-    except subprocess.TimeoutExpired as e:
-        raise DemoError("TIMEOUT", "Command exceeded time limit: " + args[0]) from e
     if log:
         log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text("ARGV: " + repr(args) + "\n\nSTDOUT:\n" + p.stdout + "\nSTDERR:\n" + p.stderr)
+        # Paths and the summary prompt may contain private meeting content.
+        log.write_text(f"tool={Path(args[0]).name} exit_code={p.returncode}\n", encoding="utf-8")
     if p.returncode:
         raise DemoError("STAGE_COMMAND_FAILED", f"{Path(args[0]).name} exited {p.returncode}; see {log}")
     return p
@@ -93,6 +139,184 @@ def ff(name: str) -> Path:
     if found:
         return Path(found)
     raise DemoError("TOOL_MISSING", f"{name} missing; expected {p}")
+
+
+def product_runtime(path: str) -> dict:
+    """Read the caller's runtime description without falling back to host tools."""
+    candidate = Path(path)
+    if not candidate.is_absolute() or not candidate.is_file():
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest must be an existing absolute file")
+    try:
+        value = read(candidate)
+    except (OSError, ValueError) as e:
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest is not readable JSON") from e
+    if not isinstance(value, dict) or value.get("schema_version") != "runtime_manifest.v1" or value.get("protocol_major") != 1:
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest schema or protocol is unsupported")
+    return value
+
+
+def probe_input_json(input_path: str, runtime: dict) -> dict:
+    """Inspect one audio file without creating a run or loading a model."""
+    result = {"schema_version": "probe_input.v1", "size_bytes": 0, "duration_ms": 0,
+              "stream_count": 0, "codec": None, "container": None,
+              "canonical_format": "wav/pcm_s16le/mono/16000",
+              "accepted": False, "reason_code": None, "estimated_work_bytes": 0}
+    source = Path(input_path)
+    try:
+        if not source.is_absolute() or not source.is_file():
+            result["reason_code"] = "INPUT_INVALID"
+            return result
+        result["size_bytes"] = source.stat().st_size
+        if result["size_bytes"] > 2 * 1024**3:
+            result["reason_code"] = "INPUT_TOO_LARGE"
+            return result
+        ffprobe = Path(runtime.get("ffprobe_path", ""))
+        if not ffprobe.is_absolute() or not ffprobe.is_file():
+            result["reason_code"] = "FFPROBE_MISSING"
+            return result
+        completed = subprocess.run(
+            [str(ffprobe), "-v", "error", "-show_entries",
+             "format=duration,format_name:stream=index,codec_type,codec_name,channels", "-of", "json", str(source)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if completed.returncode:
+            result["reason_code"] = "INPUT_PROBE_FAILED"
+            return result
+        metadata = json.loads(completed.stdout)
+        streams = metadata.get("streams", [])
+        audio = [s for s in streams if s.get("codec_type") == "audio"]
+        result["stream_count"] = len(audio)
+        if any(s.get("codec_type") == "video" for s in streams):
+            result["reason_code"] = "INPUT_VIDEO_STREAM"
+            return result
+        if len(audio) != 1:
+            result["reason_code"] = "INPUT_NO_AUDIO" if not audio else "INPUT_MULTIPLE_AUDIO_STREAMS"
+            return result
+        result["codec"] = audio[0].get("codec_name")
+        result["container"] = metadata["format"].get("format_name")
+        duration = round(float(metadata["format"]["duration"]) * 1000)
+        result["duration_ms"] = duration
+        if duration <= 0:
+            result["reason_code"] = "INPUT_DURATION_INVALID"
+        elif duration > 60 * 60 * 1000:
+            result["reason_code"] = "INPUT_TOO_LONG"
+        else:
+            # Canonical WAV plus a conservative same-volume work allowance.
+            canonical_bytes = (duration * 32) + 44
+            result["estimated_work_bytes"] = result["size_bytes"] + canonical_bytes * 2
+            result["accepted"] = True
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        result["reason_code"] = "INPUT_PROBE_FAILED"
+    return result
+
+
+def safe_asset_path(root: Path, relative_path: str, allow_external_symlink: bool) -> Path:
+    """Keep release files inside one immutable model version directory."""
+    if not isinstance(relative_path, str) or not relative_path or "\\" in relative_path:
+        raise DemoError("MODEL_PATH_INVALID", "Invalid model relative path")
+    parts = PurePosixPath(relative_path).parts
+    if relative_path.startswith("/") or any(part in ("", ".", "..") for part in parts):
+        raise DemoError("MODEL_PATH_INVALID", "Model path escapes version directory")
+    path = root.joinpath(*parts)
+    if not allow_external_symlink:
+        if any(path_part.is_symlink() for path_part in (root, *[root.joinpath(*parts[:index]) for index in range(1, len(parts) + 1)])):
+            raise DemoError("MODEL_PATH_INVALID", "Release model path contains a symlink")
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise DemoError("MODEL_PATH_INVALID", "Model path escapes version directory")
+    return path
+
+
+def product_preflight_json(runtime: dict) -> dict:
+    """Validate the same model/version binding for source and release modes."""
+    mode = runtime.get("mode")
+    if mode not in ("source", "release"):
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime mode must be source or release")
+    runtime_root = Path(runtime.get("runtime_root", ""))
+    if not runtime_root.is_absolute():
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime root must be absolute")
+    binding_path = runtime_root / ("config/asset_binding.v1.json" if mode == "source" else "asset_binding.v1.json")
+    if not binding_path.is_file():
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Asset binding is missing from runtime")
+    binding = read(binding_path)
+    if binding.get("schema_version") != "asset_binding.v1":
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Asset binding schema is unsupported")
+    binding_hash = digest(binding_path)
+    if runtime.get("asset_binding_sha256") != binding_hash:
+        raise DemoError("MODEL_BINDING_MISMATCH", "Runtime asset binding hash differs")
+    logical = binding.get("logical_assets")
+    if not isinstance(logical, list) or not logical:
+        raise DemoError("MODEL_BINDING_MISMATCH", "Asset binding has no logical assets")
+    required = [asset_id for item in logical for asset_id in item.get("required_asset_ids", [])]
+    if len(required) != len(set(required)):
+        raise DemoError("MODEL_BINDING_MISMATCH", "Asset ID occurs more than once")
+    result = {"schema_version": "preflight.v1", "core_version": CORE_VERSION, "protocol_major": 1,
+              "platform": sys.platform, "arch": platform.machine(), "config_id": binding["config_id"],
+              "pack_id": binding["pack_id"], "pack_version": runtime.get("pack_version"),
+              "asset_binding_sha256": binding_hash, "asset_manifest_sha256": runtime.get("asset_manifest_sha256"),
+              "required_asset_ids": required, "asset_states": [], "runner_probe": {}, "ready": False,
+              "reason_code": None}
+    manifest_path = Path(runtime.get("asset_manifest_path", ""))
+    if not manifest_path.is_absolute() or not manifest_path.is_file():
+        result["reason_code"] = "ASSET_MANIFEST_MISSING"
+        return result
+    if runtime.get("asset_manifest_sha256") != digest(manifest_path):
+        raise DemoError("ASSET_MANIFEST_INVALID", "Asset manifest hash differs")
+    manifest = read(manifest_path)
+    if (manifest.get("schema_version") != "asset_manifest.v1" or
+            manifest.get("config_id") != binding["config_id"] or
+            manifest.get("pack_id") != binding["pack_id"] or
+            manifest.get("asset_binding_sha256") != binding_hash or
+            manifest.get("pack_version") != runtime.get("pack_version")):
+        raise DemoError("ASSET_MANIFEST_INVALID", "Asset manifest identity differs")
+    files = manifest.get("files")
+    if not isinstance(files, list) or len(files) != len(required):
+        raise DemoError("MODEL_BINDING_MISMATCH", "Asset manifest file closure differs")
+    file_by_id = {file.get("asset_id"): file for file in files if isinstance(file, dict)}
+    if set(file_by_id) != set(required) or len(file_by_id) != len(files):
+        raise DemoError("MODEL_BINDING_MISMATCH", "Asset IDs are missing or repeated")
+    paths = [file.get("relative_path") for file in files]
+    if len(paths) != len(set(paths)):
+        raise DemoError("MODEL_BINDING_MISMATCH", "Asset path occurs more than once")
+    for item in logical:
+        for asset_id in item["required_asset_ids"]:
+            relative = file_by_id[asset_id].get("relative_path")
+            if item["kind"] == "file" and relative != item["relative_path"]:
+                raise DemoError("MODEL_BINDING_MISMATCH", f"Path mismatch for {asset_id}")
+            if item["kind"] == "snapshot_dir" and not relative.startswith(item["relative_path"] + "/"):
+                raise DemoError("MODEL_BINDING_MISMATCH", f"Snapshot mismatch for {asset_id}")
+    root = Path(runtime.get("model_root", ""))
+    if not root.is_absolute():
+        raise DemoError("RUNTIME_MANIFEST_INVALID", "Model root must be absolute")
+    for asset_id in required:
+        file = file_by_id[asset_id]
+        path = safe_asset_path(root, file["relative_path"], mode == "source")
+        state = {"asset_id": asset_id, "relative_path": file["relative_path"], "ready": False,
+                 "reason_code": None}
+        if not path.is_file():
+            state["reason_code"] = "MODEL_ASSET_MISSING"
+        elif path.stat().st_size != file.get("bytes"):
+            state["reason_code"] = "MODEL_ASSET_SIZE_MISMATCH"
+        elif digest(path) != file.get("sha256"):
+            state["reason_code"] = "MODEL_ASSET_HASH_MISMATCH"
+        else:
+            state["ready"] = True
+        result["asset_states"].append(state)
+    for name in ("core_command", "desktop_worker_command", "speaker_runner_command"):
+        command_items = runtime.get(name)
+        valid = (isinstance(command_items, list) and bool(command_items) and
+                 all(isinstance(arg, str) and arg for arg in command_items) and
+                 Path(command_items[0]).is_absolute() and Path(command_items[0]).is_file())
+        if valid and len(command_items) > 1 and command_items[1].endswith(".py"):
+            valid = Path(command_items[1]).is_absolute() and Path(command_items[1]).is_file()
+        result["runner_probe"][name] = {"ready": bool(valid), "reason_code": None if valid else "ENGINE_MISSING"}
+    for name in ("ffmpeg_path", "ffprobe_path", "llama_path"):
+        path = Path(runtime.get(name, ""))
+        valid = path.is_absolute() and path.is_file()
+        result["runner_probe"][name] = {"ready": valid, "reason_code": None if valid else "ENGINE_MISSING"}
+    result["ready"] = all(item["ready"] for item in result["asset_states"]) and all(item["ready"] for item in result["runner_probe"].values())
+    if not result["ready"]:
+        result["reason_code"] = next((item["reason_code"] for item in result["asset_states"] if not item["ready"]), None) or "ENGINE_MISSING"
+    return result
 
 
 def model_paths(config: dict) -> dict[str, Path]:
@@ -140,6 +364,15 @@ def model_paths(config: dict) -> dict[str, Path]:
                      pyannote_embedding=d / "embedding/pytorch_model.bin",
                      pyannote_plda=d / "plda/plda.npz",
                      pyannote_xvec=d / "plda/xvec_transform.npz")
+    elif config["diarization"] == "nemotron3":
+        paths.pop("segmentation")
+        paths.pop("embedding")
+        paths["speaker_model"] = ROOT / "model_store/desktop/speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf"
+        os_name = "macos" if sys.platform == "darwin" else "windows" if sys.platform == "win32" else "linux"
+        architecture = "x86_64" if platform.machine().lower() in ("x86_64", "amd64") else "aarch64"
+        binary = "nemo-speech.exe" if sys.platform == "win32" else "nemo-speech"
+        release_name = f"nemo-speech-0.3.0-{os_name}-{architecture}-cpu"
+        paths["speaker_runtime"] = ROOT / "deps_store/build/nemo-speech-release/extracted" / release_name / "bin" / binary
     if asr == "qwen3_asr" or timestamp_adapter == "qwen_forced_aligner" or config["diarization"] == "pyannote":
         paths["desktop_python"] = ROOT / "deps_store/desktop-python/bin/python"
         paths["desktop_worker"] = ROOT / "src/desktop_inference.py"
@@ -235,7 +468,6 @@ def make_chunks(regions: list[dict]) -> list[dict]:
 def vad_stage(run: Path, paths: dict):
     import sherpa_onnx
     import numpy as np
-    x = samples(run / "canonical.wav")
     cfg = sherpa_onnx.VadModelConfig()
     cfg.silero_vad.model = paths["vad"]["path"]
     cfg.silero_vad.threshold = 0.5
@@ -246,12 +478,24 @@ def vad_stage(run: Path, paths: dict):
     detector = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
     step = cfg.silero_vad.window_size
     regions = []
-    for i in range(0, len(x), step):
-        detector.accept_waveform(x[i:i + step])
-        while not detector.empty():
-            q = detector.front
-            regions.append({"start_ms": round(q.start * 1000 / 16000), "end_ms": round((q.start + len(q.samples)) * 1000 / 16000)})
-            detector.pop()
+    peak = 0.0
+    sum_squares = 0.0
+    clipped = 0
+    sample_count = 0
+    with wave.open(str(run / "canonical.wav"), "rb") as source:
+        while raw := source.readframes(step):
+            x = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            if not len(x):
+                break
+            peak = max(peak, float(np.max(np.abs(x))))
+            sum_squares += float(np.sum(x * x, dtype=np.float64))
+            clipped += int(np.count_nonzero(np.abs(x) >= 0.98))
+            sample_count += len(x)
+            detector.accept_waveform(x)
+            while not detector.empty():
+                q = detector.front
+                regions.append({"start_ms": round(q.start * 1000 / 16000), "end_ms": round((q.start + len(q.samples)) * 1000 / 16000)})
+                detector.pop()
     detector.flush()
     while not detector.empty():
         q = detector.front
@@ -259,7 +503,8 @@ def vad_stage(run: Path, paths: dict):
         detector.pop()
     duration = read(run / "input.json")["duration_ms"]
     regions = [dict(start_ms=max(0, r["start_ms"]), end_ms=min(duration, r["end_ms"])) for r in regions if r["end_ms"] > r["start_ms"]]
-    quality = {"peak": round(float(np.max(np.abs(x))), 4), "rms": round(float(np.sqrt(np.mean(x * x))), 4), "clipping_fraction": round(float(np.mean(np.abs(x) >= 0.98)), 6)}
+    quality = {"peak": round(peak, 4), "rms": round((sum_squares / max(1, sample_count)) ** 0.5, 4),
+               "clipping_fraction": round(clipped / max(1, sample_count), 6)}
     dump(run / "regions.json", {"schema_version": "1.0", "regions": regions, "quality": quality})
     chunks = make_chunks(regions)
     dump(run / "chunks.json", {"schema_version": "1.0", "chunks": chunks})
@@ -278,7 +523,7 @@ def asr_stage(run: Path, config: dict, paths: dict):
         dump(run / "asr_raw.json", {"schema_version": "1.0", "segments": []})
         return
     if config["asr"] == "qwen3_asr":
-        command([paths["desktop_python"]["path"], paths["desktop_worker"]["path"],
+        command([paths["desktop_python"]["path"]] + ([paths["desktop_worker"]["path"]] if paths["desktop_worker"]["path"] else []) + [
                  "asr", "--run", str(run), "--model-dir", str(Path(paths["asr"]["path"]).parent),
                  "--max-new-tokens", str(config.get("asr_max_new_tokens", 128))],
                 run / "logs/asr.log", timeout=3600)
@@ -296,25 +541,28 @@ def asr_stage(run: Path, config: dict, paths: dict):
                 entries.append({"start_ms": offsets["from"], "end_ms": offsets["to"], "text": text, "language": language(text), "source_chunk": None, "timestamp_source": "model"})
     else:
         import sherpa_onnx
+        import numpy as np
         if config["asr"] == "sensevoice_onnx":
             recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=4, use_itn=True)
         else:
             recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=4)
-        x = samples(run / "canonical.wav")
         previous_text = ""
-        for c in chunks:
-            stream = recognizer.create_stream()
-            sl = x[round(c["start_ms"] * 16):round(c["end_ms"] * 16)]
-            stream.accept_waveform(16000, sl)
-            recognizer.decode_stream(stream)
-            text = stream.result.text.strip()
-            for n in range(min(24, len(previous_text), len(text)), 1, -1):
-                if previous_text[-n:] == text[:n]:
-                    text = text[n:].lstrip()
-                    break
-            if text:
-                entries.append({"start_ms": c["core_start_ms"], "end_ms": c["core_end_ms"], "text": text, "language": language(text), "source_chunk": c["id"], "timestamp_source": "chunk_core_approximate"})
-                previous_text = text
+        with wave.open(str(run / "canonical.wav"), "rb") as audio:
+            for c in chunks:
+                stream = recognizer.create_stream()
+                audio.setpos(round(c["start_ms"] * 16))
+                frames = audio.readframes(round((c["end_ms"] - c["start_ms"]) * 16))
+                sl = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+                stream.accept_waveform(16000, sl)
+                recognizer.decode_stream(stream)
+                text = stream.result.text.strip()
+                for n in range(min(24, len(previous_text), len(text)), 1, -1):
+                    if previous_text[-n:] == text[:n]:
+                        text = text[n:].lstrip()
+                        break
+                if text:
+                    entries.append({"start_ms": c["core_start_ms"], "end_ms": c["core_end_ms"], "text": text, "language": language(text), "source_chunk": c["id"], "timestamp_source": "chunk_core_approximate"})
+                    previous_text = text
     if not entries:
         raise DemoError("ASR_EMPTY", "VAD found speech but ASR returned no text")
     dump(run / "asr_raw.json", {"schema_version": "1.0", "segments": entries})
@@ -322,7 +570,7 @@ def asr_stage(run: Path, config: dict, paths: dict):
 
 def timed_stage(run: Path, config: dict, paths: dict):
     if config.get("timestamp_alignment", "qwen_forced_aligner" if config["asr"] == "qwen3_asr" else "passthrough") == "qwen_forced_aligner":
-        command([paths["desktop_python"]["path"], paths["desktop_worker"]["path"],
+        command([paths["desktop_python"]["path"]] + ([paths["desktop_worker"]["path"]] if paths["desktop_worker"]["path"] else []) + [
                  "align", "--run", str(run), "--model-dir", str(Path(paths["aligner"]["path"]).parent)],
                 run / "logs/timestamp_alignment.log", timeout=3600)
         raw = read(run / "asr_timed.json")
@@ -336,6 +584,16 @@ def timed_stage(run: Path, config: dict, paths: dict):
 
 
 def diarization_stage(run: Path, config: dict, paths: dict, num_speakers: int | None):
+    if config["diarization"] == "nemotron3":
+        from nemotron_diarization import NemotronError, run_nemotron
+        try:
+            result = run_nemotron(run, Path(paths["speaker_runtime"]["path"]),
+                                  Path(paths["speaker_model"]["path"]),
+                                  read(run / "input.json")["duration_ms"], num_speakers)
+        except NemotronError as exc:
+            raise DemoError(exc.code, str(exc)) from exc
+        dump(run / "speaker_turns.json", result)
+        return
     if config["diarization"] == "pyannote":
         args = [paths["desktop_python"]["path"], paths["desktop_worker"]["path"],
                 "diarize", "--run", str(run),
@@ -646,7 +904,7 @@ def stamp(ms: int) -> str:
 
 
 def export(run: Path, out: Path, manifest: dict):
-    from readable_transcript import build_turns, display_text
+    from readable_transcript import build_turns, display_text, to_readable_blocks
 
     if public_files(manifest) != PUBLIC_FILES_V2:
         raise DemoError("OUTPUT_CONTRACT_UNSUPPORTED", "New exports require the three-document contract")
@@ -679,6 +937,7 @@ def export(run: Path, out: Path, manifest: dict):
     source_ids = [s["id"] for turn in turns for s in turn["sources"]]
     if source_ids != [s["id"] for s in tr["segments"]]:
         raise DemoError("EXPORT_INVALID", "Readable transcript lost or duplicated source segments")
+    dump(run / "readable_blocks.v1.json", {"schema_version": "readable_blocks.v1", "blocks": to_readable_blocks(turns)})
     for turn in turns:
         if turn["speaker_status"] == "unknown":
             people = "说话人未知"
@@ -740,6 +999,12 @@ def export(run: Path, out: Path, manifest: dict):
 
 def cli():
     parser = argparse.ArgumentParser(description="Offline recording to transcript and minutes")
+    parser.add_argument("--protocol-version", action="store_true")
+    parser.add_argument("--probe-input-json", action="store_true")
+    parser.add_argument("--json-preflight", action="store_true")
+    parser.add_argument("--request-file")
+    parser.add_argument("--runtime-manifest")
+    parser.add_argument("--events-jsonl", action="store_true")
     parser.add_argument("--setup", action="store_true")
     parser.add_argument("--pipeline", choices=("mobile", "desktop"))
     parser.add_argument("--input")
@@ -752,6 +1017,31 @@ def cli():
     parser.add_argument("--num-speakers", type=int, help="Exact count of distinguishable voices in the recording (1–8), including audible background speakers; omit for automatic estimation")
     parser.add_argument("--resume")
     args = parser.parse_args()
+    if args.protocol_version:
+        if any((args.probe_input_json, args.json_preflight, args.request_file, args.runtime_manifest, args.events_jsonl)):
+            raise DemoError("ARGUMENT_CONFLICT", "Version query does not accept other product arguments")
+        print(json.dumps({"schema_version": "engine_protocol.v1", "protocol_major": 1,
+                          "core_version": CORE_VERSION}, separators=(",", ":")))
+        return 0
+    if args.probe_input_json:
+        if not args.input or not args.runtime_manifest or any((args.json_preflight, args.request_file, args.events_jsonl, args.setup, args.resume)):
+            raise DemoError("ARGUMENT_CONFLICT", "Probe requires --input and --runtime-manifest only")
+        runtime = product_runtime(args.runtime_manifest)
+        print(json.dumps(probe_input_json(args.input, runtime), separators=(",", ":")))
+        return 0
+    if args.json_preflight:
+        if not args.runtime_manifest or any((args.probe_input_json, args.request_file, args.events_jsonl, args.setup, args.resume, args.input)):
+            raise DemoError("ARGUMENT_CONFLICT", "Preflight requires only --runtime-manifest")
+        print(json.dumps(product_preflight_json(product_runtime(args.runtime_manifest)), separators=(",", ":")))
+        return 0
+    if args.request_file or args.events_jsonl:
+        if not args.request_file or not args.runtime_manifest or not args.events_jsonl or any(
+            (args.probe_input_json, args.json_preflight, args.setup, args.resume, args.input, args.pipeline, args.output_dir, args.config)):
+            raise DemoError("ARGUMENT_CONFLICT", "Run requires request, runtime manifest and JSONL events only")
+        from product_run import execute
+        return execute(sys.modules[__name__], args.request_file, product_runtime(args.runtime_manifest))
+    if args.runtime_manifest:
+        raise DemoError("ARGUMENT_CONFLICT", "Runtime manifest requires a product command")
     configs = read(LOCK)["configs"]
     if args.setup:
         for cid, cfg in configs.items():
@@ -878,14 +1168,19 @@ def cli():
         if manifest["stages"]["export"] != "completed":
             manifest["output_hashes"] = export(run, out, manifest)
             manifest["stages"]["export"] = "completed"
+        blocks = run / "readable_blocks.v1.json"
+        if blocks.is_file():
+            manifest.setdefault("artifact_hashes", {})["export"] = {blocks.name: digest(blocks)}
         tr = read(run / "transcript.json")
         mi = read(run / "minutes.json")
         manifest["status"] = "completed_no_speech" if not tr["segments"] else "completed_with_warnings" if any(s["speaker_status"] == "unknown" or "timestamp_approximate" in s["flags"] for s in tr["segments"]) or mi.get("filter_warnings") or mi.get("merge_warnings") else "completed"
         manifest["finished_at"] = time.time()
         dump(run / "run_manifest.json", manifest)
         unit = 1 if sys.platform == "darwin" else 1024
+        self_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit if resource else None
+        child_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * unit if resource else None
         active_seconds = sum(manifest["stage_seconds"].values())
-        dump(run / "metrics.json", {"schema_version": "1.0", "audio_seconds": tr["duration_ms"] / 1000, "processing_seconds": round(active_seconds, 3), "rtf": round(active_seconds / (tr["duration_ms"] / 1000), 3), "stage_seconds": manifest["stage_seconds"], "segments": len(tr["segments"]), "peak_self_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit, "peak_child_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * unit, "run_disk_bytes": sum(p.stat().st_size for p in run.rglob("*") if p.is_file()), "user_output_bytes": sum(p.stat().st_size for p in out.iterdir() if p.is_file())})
+        dump(run / "metrics.json", {"schema_version": "1.0", "audio_seconds": tr["duration_ms"] / 1000, "processing_seconds": round(active_seconds, 3), "rtf": round(active_seconds / (tr["duration_ms"] / 1000), 3), "stage_seconds": manifest["stage_seconds"], "segments": len(tr["segments"]), "peak_self_rss_bytes": self_rss, "peak_child_rss_bytes": child_rss, "run_disk_bytes": sum(p.stat().st_size for p in run.rglob("*") if p.is_file()), "user_output_bytes": sum(p.stat().st_size for p in out.iterdir() if p.is_file())})
         print(f"pipeline={args.pipeline} target={target} config_id={cid} status={manifest['status']}")
         print(f"transcript={out / 'meeting_transcript.md'}")
         print(f"readable_transcript={out / 'meeting_readable_transcript.md'}")

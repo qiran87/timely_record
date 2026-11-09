@@ -1,0 +1,44 @@
+{
+  "schema_version": "asset_binding.v1",
+  "config_id": "desktop-sensevoice-aligned-nemotron3-qwen4-v1",
+  "pack_id": "pc-offline",
+  "binding_version": 1,
+  "logical_assets": [
+    {
+      "key": "vad",
+      "kind": "file",
+      "relative_path": "shared/silero-vad/silero_vad.onnx",
+      "required_asset_ids": ["silero-vad-onnx"]
+    },
+    {
+      "key": "asr",
+      "kind": "file",
+      "relative_path": "asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+      "required_asset_ids": ["sensevoice-model"]
+    },
+    {
+      "key": "asr_tokens",
+      "kind": "file",
+      "relative_path": "asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
+      "required_asset_ids": ["sensevoice-tokens"]
+    },
+    {
+      "key": "aligner_snapshot",
+      "kind": "snapshot_dir",
+      "relative_path": "aligner-qwen3-0.6b",
+      "required_asset_ids": ["aligner-model", "aligner-config", "aligner-generation", "aligner-tokenizer-config", "aligner-vocab", "aligner-merges", "aligner-preprocessor", "aligner-chat-template"]
+    },
+    {
+      "key": "speaker_model",
+      "kind": "file",
+      "relative_path": "speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
+      "required_asset_ids": ["nemotron-q8"]
+    },
+    {
+      "key": "summary",
+      "kind": "file",
+      "relative_path": "summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      "required_asset_ids": ["qwen4-summary"]
+    }
+  ]
+}

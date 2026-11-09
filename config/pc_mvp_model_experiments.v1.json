@@ -14,7 +14,7 @@
     {
       "profile_id": "pc-nemotron3-q8-mvp-v1",
       "core_config_id": "desktop-sensevoice-aligned-nemotron3-qwen4-v1",
-      "core_config_status": "planned_adapter_not_runnable",
+      "core_config_status": "macos_x86_64_source_mode_run_verified_release_pending",
       "purpose": "sole PC MVP target pipeline; speaker stage uses NVIDIA Nemotron-3-Diarization Q8_0",
       "asset_ids": [
         "silero-vad",
@@ -105,8 +105,8 @@
           "sha256": "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
         }
       ],
-      "local_status": "not_downloaded_as_of_2026-11-09",
-      "runtime_status": "adapter_not_implemented",
+      "local_status": "downloaded_and_sha256_verified_2026-11-09",
+      "runtime_status": "macos_x86_64_source_mode_run_verified_release_pending",
       "rights_status": "license_and_runtime_review_pending"
     },
     "qwen3-4b-q4-summary": {

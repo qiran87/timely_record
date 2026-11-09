@@ -1,5 +1,6 @@
 # Local model weights, downloaded tools/source, and authorized recordings
 /model_store/
+/.dev_model_pack/
 /deps_store/
 /data/
 /samples/

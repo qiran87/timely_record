@@ -3,7 +3,7 @@
 ## Read the project documents first
 
 - CLI usage and current behavior: [README](README.md). Check the source, configuration, and tests for the executable contracts.
-- Current [five-component development plan](config/pc_mvp_model_experiments.v1.json) selects Silero VAD, SenseVoice INT8, Qwen3 ForcedAligner 0.6B, NVIDIA Nemotron-3-Diarization Q8_0, and Qwen3-4B Q4 as the target pipeline. First connect the full chain; do not schedule a Community-1 versus Nemotron quality comparison for this milestone. Legacy `models.lock.json` configurations remain for independent CLI and historical-run compatibility. Nemotron weights and adapter are not yet present/runnable as of 2026-11-09.
+- Current [five-component development plan](config/pc_mvp_model_experiments.v1.json) selects Silero VAD, SenseVoice INT8, Qwen3 ForcedAligner 0.6B, NVIDIA Nemotron-3-Diarization Q8_0, and Qwen3-4B Q4 as the target pipeline. Do not schedule a Community-1 versus Nemotron quality comparison for this milestone. Legacy `models.lock.json` configurations remain for independent CLI and historical-run compatibility. On 2026-11-09 the Q8 weight, native adapter, and a macOS x86_64 source-mode full-chain sample run were verified; that does not establish a release package, a 15-minute run, or quality acceptance.
 - Pin model and dependency versions in the repository's configuration and lock files. Verify source, license, hash, target platform, and actual local files before declaring an asset ready.
 - Inspect `model_store/` and `deps_store/` on every new task; the user's manual downloads may have changed since this file was written. Verify actual files, hashes, Git commits, and target platform before using them.
 

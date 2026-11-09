@@ -49,3 +49,17 @@ def display_text(sources: list[dict]) -> str:
                 result += " "
         result += part
     return result
+
+
+def to_readable_blocks(turns: list[dict]) -> list[dict]:
+    """Project the exact Markdown grouping into a bounded UI data contract."""
+    return [{
+        "block_id": f"block_{index:04d}",
+        "start_ms": turn["start_ms"],
+        "end_ms": turn["end_ms"],
+        "speaker_status": turn["speaker_status"],
+        "speaker_ids": list(turn["speaker_ids"]),
+        "source_seg_ids": [source["id"] for source in turn["sources"]],
+        "text": display_text(turn["sources"]),
+        "flags": sorted({flag for source in turn["sources"] for flag in source["flags"]}),
+    } for index, turn in enumerate(turns, start=1)]

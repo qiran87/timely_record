@@ -132,6 +132,26 @@
       "summary_max_tokens": 1200,
       "summary_global_max_tokens": 1800,
       "note": "Intel CPU fallback: SenseVoice ASR, Qwen forced alignment, pyannote speaker, Qwen4 summary; Qwen ASR 1.7B timed out on 11.5 s probe"
+    },
+    "desktop-sensevoice-aligned-nemotron3-qwen4-v1": {
+      "pipeline": "desktop",
+      "asr": "sensevoice_onnx",
+      "timestamp_alignment": "qwen_forced_aligner",
+      "diarization": "nemotron3",
+      "summary": "llama_cpp_desktop",
+      "paths": {
+        "vad": "model_store/shared/silero-vad/silero_vad.onnx",
+        "asr": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
+        "asr_tokens": "model_store/mobile/asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
+        "aligner": "model_store/desktop/aligner-qwen3-0.6b/model.safetensors",
+        "speaker_model": "model_store/desktop/speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
+        "summary": "model_store/desktop/summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "summary_runtime": "deps_store/build/llama/bin/llama-completion"
+      },
+      "summary_window_chars": 4000,
+      "summary_max_tokens": 1200,
+      "summary_global_max_tokens": 1800,
+      "note": "PC MVP target; local GGUF and native runner are required, no fallback to old speaker model"
     }
   }
 }

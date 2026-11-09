@@ -53,6 +53,10 @@ class ContractTests(unittest.TestCase):
             self.assertIn("[00:00:00.100–00:00:02.000] speaker_1", readable)
             self.assertIn("./meeting_transcript.md#seg_0001", readable)
             self.assertIn("./meeting_transcript.md#seg_0001", (out / "meeting_minutes.md").read_text())
+            blocks = json.loads((run / "readable_blocks.v1.json").read_text())
+            self.assertEqual(blocks["schema_version"], "readable_blocks.v1")
+            self.assertEqual(blocks["blocks"][0]["source_seg_ids"], ["seg_0001"])
+            self.assertEqual(blocks["blocks"][0]["text"], self.transcript["segments"][0]["text"])
             with self.assertRaises(DemoError):
                 export(run, out, manifest)
 
@@ -67,6 +71,7 @@ class ContractTests(unittest.TestCase):
             manifest = {"input": "/tmp/silence.wav", "pipeline": "mobile", "target": "host",
                         "config_id": "mobile-v1", "summary_lang": "bilingual", "output_contract_version": 2}
             self.assertEqual(len(export(run, out, manifest)), 3)
+            self.assertEqual(json.loads((run / "readable_blocks.v1.json").read_text())["blocks"], [])
             for p in out.iterdir():
                 self.assertIn("未检测到语音", p.read_text())
 
