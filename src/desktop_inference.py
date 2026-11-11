@@ -10,6 +10,8 @@ import argparse
 import json
 import os
 import re
+import sys
+import types
 import wave
 from pathlib import Path
 
@@ -18,7 +20,33 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["HF_DATASETS_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
-os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("OMP_NUM_THREADS", str(min(4, max(1, os.cpu_count() or 1))))
+
+
+def inference_threads() -> int:
+    """Honor the product's thread budget without exceeding local CPU capacity."""
+    try:
+        requested = int(os.environ["OMP_NUM_THREADS"])
+    except (KeyError, ValueError):
+        requested = 4
+    return min(4, max(1, os.cpu_count() or 1), max(1, requested))
+
+
+def _guard_optional_japanese_tokenizer():
+    """The PC product supports Chinese/English; skip a 38 MB Japanese tokenizer model.
+
+    qwen-asr imports nagisa eagerly even when aligning Chinese or English. Its
+    Japanese tokenizer is unused in the product flow and must not add a hidden
+    model weight to the otherwise model-free installer. Standalone source runs
+    outside the product scope keep the real nagisa dependency.
+    """
+    if os.environ.get("TIMELY_PRODUCT_LANGUAGE_SCOPE") != "zh_en":
+        return
+    module = types.ModuleType("nagisa")
+    def unsupported_japanese(_text):
+        raise RuntimeError("Japanese alignment is not supported by the PC product")
+    module.tagging = unsupported_japanese
+    sys.modules["nagisa"] = module
 
 
 def read(path: Path):
@@ -85,10 +113,11 @@ def split_aligned_text(text: str, tokens: list, clip_start: int, clip_end: int,
 
 
 def recognize(run: Path, model_dir: Path, max_new_tokens: int = 128):
+    _guard_optional_japanese_tokenizer()
     import torch
     from qwen_asr import Qwen3ASRModel
 
-    torch.set_num_threads(4)
+    torch.set_num_threads(inference_threads())
 
     chunks = read(run / "chunks.json")["chunks"]
     if not chunks:
@@ -115,10 +144,11 @@ def recognize(run: Path, model_dir: Path, max_new_tokens: int = 128):
 
 
 def align(run: Path, model_dir: Path):
+    _guard_optional_japanese_tokenizer()
     import torch
     from qwen_asr import Qwen3ForcedAligner
 
-    torch.set_num_threads(4)
+    torch.set_num_threads(inference_threads())
 
     raw = read(run / "asr_raw.json")
     if not raw["segments"]:
@@ -151,7 +181,7 @@ def diarize(run: Path, model_dir: Path, num_speakers: int | None):
     import torch
     from pyannote.audio import Pipeline
 
-    torch.set_num_threads(4)
+    torch.set_num_threads(inference_threads())
 
     if not read(run / "regions.json")["regions"]:
         save(run / "speaker_turns.json", {"schema_version": "1.0", "turns": [],

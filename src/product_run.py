@@ -57,7 +57,12 @@ def execute(core, request_file: str, runtime: dict) -> int:
         raise Error("RUN_REQUEST_INVALID", "Run paths do not match job/run identity")
     if not inp.is_file() or inp.is_symlink():
         raise Error("INPUT_INVALID", "Managed input is missing or is a link")
-    cfg = core.read(core.LOCK)["configs"].get(req.get("config_id"))
+    runtime_root = Path(runtime["runtime_root"])
+    config_lock = core.LOCK if runtime["mode"] == "source" else runtime_root / "config/models.lock.json"
+    provenance_root = core.ROOT / "src" if runtime["mode"] == "source" else runtime_root / "config/source-provenance"
+    orchestrator_hash = core.digest(provenance_root / "timely_record.py")
+    renderer_hash = core.digest(provenance_root / "readable_transcript.py")
+    cfg = core.read(config_lock)["configs"].get(req.get("config_id"))
     if not cfg or cfg.get("pipeline") != "desktop" or cfg.get("diarization") != "nemotron3":
         raise Error("CONFIG_INVALID", "Unsupported product configuration")
     binding_root = Path(runtime["runtime_root"])
@@ -85,7 +90,8 @@ def execute(core, request_file: str, runtime: dict) -> int:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    os.environ["OMP_NUM_THREADS"] = "4"
+    os.environ["TIMELY_PRODUCT_LANGUAGE_SCOPE"] = "zh_en"
+    os.environ["OMP_NUM_THREADS"] = str(core.inference_threads())
     operations = {
         "input": lambda: core.normalize(inp, run),
         "vad": lambda: core.vad_stage(run, assets),
@@ -111,8 +117,8 @@ def execute(core, request_file: str, runtime: dict) -> int:
             "asset_binding_sha256": req["asset_binding_sha256"],
             "engine_manifest_sha256": runtime["engine_manifest_sha256"],
             "config_id": req["config_id"], "config_snapshot": cfg,
-            "orchestrator_sha256": core.digest(Path(core.__file__)),
-            "readable_renderer_sha256": core.digest(core.ROOT / "src/readable_transcript.py"),
+            "orchestrator_sha256": orchestrator_hash,
+            "readable_renderer_sha256": renderer_hash,
             "output_dir": str(out), "summary_lang": req["summary_lang"],
             "meeting_date": req.get("meeting_date"), "timezone": req.get("timezone"),
             "status": "preflight", "stages": {stage: "pending" for stage in core.STAGES},
@@ -127,7 +133,7 @@ def execute(core, request_file: str, runtime: dict) -> int:
                     "input_sha256": core.digest(inp), "model_installation_id": req["model_installation_id"],
                     "asset_manifest_sha256": req["asset_manifest_sha256"], "asset_binding_sha256": req["asset_binding_sha256"],
                     "engine_manifest_sha256": runtime["engine_manifest_sha256"], "config_id": req["config_id"],
-                    "orchestrator_sha256": core.digest(Path(core.__file__))}
+                    "orchestrator_sha256": orchestrator_hash}
         if any(manifest.get(key) != value for key, value in expected.items()):
             raise Error("RESUME_MISMATCH", "Input, runtime, or model changed")
         for stage in core.STAGES[:-1]:

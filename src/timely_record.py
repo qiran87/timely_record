@@ -77,7 +77,20 @@ def read(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def inference_threads() -> int:
+    """Keep native inference inside the machine's logical CPU budget."""
+    return min(4, max(1, os.cpu_count() or 1))
+
+
 def command(args: list[str], log: Path | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+    started = time.monotonic()
+    def record(status: str, exit_code: int | None = None) -> None:
+        if log:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            # Never record argv, prompt, stdout, stderr, or private meeting text.
+            log.write_text(f"tool={Path(args[0]).name} status={status} "
+                           f"exit_code={exit_code if exit_code is not None else '-'} "
+                           f"elapsed_seconds={time.monotonic() - started:.3f}\n", encoding="utf-8")
     try:
         process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout = bytearray()
@@ -109,6 +122,7 @@ def command(args: list[str], log: Path | None = None, timeout: int | None = None
         except subprocess.TimeoutExpired as e:
             process.kill()
             process.wait()
+            record("timeout")
             raise DemoError("TIMEOUT", "Command exceeded time limit: " + Path(args[0]).name) from e
         finally:
             for reader in readers:
@@ -116,16 +130,15 @@ def command(args: list[str], log: Path | None = None, timeout: int | None = None
             process.stdout.close()
             process.stderr.close()
         if oversized.is_set():
+            record("output_too_large", process.returncode)
             raise DemoError("STAGE_OUTPUT_TOO_LARGE", "Command output exceeded 1 MiB")
         p = subprocess.CompletedProcess(args, process.returncode,
                                         stdout.decode("utf-8", errors="replace"),
                                         stderr.decode("utf-8", errors="replace"))
     except FileNotFoundError as e:
+        record("missing")
         raise DemoError("TOOL_MISSING", str(e)) from e
-    if log:
-        log.parent.mkdir(parents=True, exist_ok=True)
-        # Paths and the summary prompt may contain private meeting content.
-        log.write_text(f"tool={Path(args[0]).name} exit_code={p.returncode}\n", encoding="utf-8")
+    record("completed" if p.returncode == 0 else "failed", p.returncode)
     if p.returncode:
         raise DemoError("STAGE_COMMAND_FAILED", f"{Path(args[0]).name} exited {p.returncode}; see {log}")
     return p
@@ -152,6 +165,8 @@ def product_runtime(path: str) -> dict:
         raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest is not readable JSON") from e
     if not isinstance(value, dict) or value.get("schema_version") != "runtime_manifest.v1" or value.get("protocol_major") != 1:
         raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest schema or protocol is unsupported")
+    # Private application cache; never accept a cache path from the runtime JSON.
+    value["_preflight_cache_path"] = str(candidate.parent / "model-preflight-cache.v1.json")
     return value
 
 
@@ -226,7 +241,20 @@ def safe_asset_path(root: Path, relative_path: str, allow_external_symlink: bool
     return path
 
 
-def product_preflight_json(runtime: dict) -> dict:
+def _asset_file_identity(path: Path) -> dict:
+    """Cheap change detector, never a substitute for the run-time SHA-256 check."""
+    stat = path.stat()
+    return {"resolved_path": str(path.resolve()), "dev": stat.st_dev, "ino": stat.st_ino,
+            "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
+
+
+def _preflight_cache_identity(runtime: dict, binding_hash: str) -> dict:
+    return {"schema_version": "model_preflight_cache.v1", "model_root": runtime.get("model_root"),
+            "asset_manifest_sha256": runtime.get("asset_manifest_sha256"),
+            "asset_binding_sha256": binding_hash}
+
+
+def product_preflight_json(runtime: dict, allow_cached_assets: bool = False) -> dict:
     """Validate the same model/version binding for source and release modes."""
     mode = runtime.get("mode")
     if mode not in ("source", "release"):
@@ -287,6 +315,30 @@ def product_preflight_json(runtime: dict) -> dict:
     root = Path(runtime.get("model_root", ""))
     if not root.is_absolute():
         raise DemoError("RUNTIME_MANIFEST_INVALID", "Model root must be absolute")
+    cache_path_value = runtime.get("_preflight_cache_path") if allow_cached_assets else None
+    cache_path = Path(cache_path_value) if isinstance(cache_path_value, str) else None
+    cache_identity = _preflight_cache_identity(runtime, binding_hash)
+    cached_files = None
+    if cache_path and cache_path.is_absolute():
+        try:
+            cache = read(cache_path)
+            if all(cache.get(key) == value for key, value in cache_identity.items()) and isinstance(cache.get("files"), dict):
+                cached_files = cache["files"]
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    current_files = {}
+    cache_hit = cached_files is not None and len(cached_files) == len(required)
+    if cache_hit:
+        for asset_id in required:
+            file = file_by_id[asset_id]
+            path = safe_asset_path(root, file["relative_path"], mode == "source")
+            try:
+                if not path.is_file() or _asset_file_identity(path) != cached_files.get(asset_id):
+                    cache_hit = False
+                    break
+            except OSError:
+                cache_hit = False
+                break
     for asset_id in required:
         file = file_by_id[asset_id]
         path = safe_asset_path(root, file["relative_path"], mode == "source")
@@ -296,10 +348,24 @@ def product_preflight_json(runtime: dict) -> dict:
             state["reason_code"] = "MODEL_ASSET_MISSING"
         elif path.stat().st_size != file.get("bytes"):
             state["reason_code"] = "MODEL_ASSET_SIZE_MISMATCH"
-        elif digest(path) != file.get("sha256"):
-            state["reason_code"] = "MODEL_ASSET_HASH_MISMATCH"
+        elif cache_hit:
+            try:
+                state["ready"] = _asset_file_identity(path) == cached_files[asset_id]
+            except OSError:
+                state["ready"] = False
+            if not state["ready"]:
+                state["reason_code"] = "MODEL_ASSET_HASH_MISMATCH"
         else:
-            state["ready"] = True
+            before = _asset_file_identity(path)
+            state["ready"] = digest(path) == file.get("sha256")
+            after = _asset_file_identity(path)
+            if before != after:
+                state["ready"] = False
+                state["reason_code"] = "MODEL_ASSET_HASH_MISMATCH"
+            elif state["ready"]:
+                current_files[asset_id] = after
+            else:
+                state["reason_code"] = "MODEL_ASSET_HASH_MISMATCH"
         result["asset_states"].append(state)
     for name in ("core_command", "desktop_worker_command", "speaker_runner_command"):
         command_items = runtime.get(name)
@@ -316,6 +382,19 @@ def product_preflight_json(runtime: dict) -> dict:
     result["ready"] = all(item["ready"] for item in result["asset_states"]) and all(item["ready"] for item in result["runner_probe"].values())
     if not result["ready"]:
         result["reason_code"] = next((item["reason_code"] for item in result["asset_states"] if not item["ready"]), None) or "ENGINE_MISSING"
+    if result["ready"] and not cache_hit and cache_path and cache_path.is_absolute():
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = cache_path.with_name(cache_path.name + f".{uuid.uuid4().hex}.tmp")
+            with temporary.open("x", encoding="utf-8") as output:
+                os.chmod(temporary, 0o600)
+                json.dump({**cache_identity, "files": current_files}, output, separators=(",", ":"))
+            temporary.replace(cache_path)
+        except OSError:
+            try:
+                temporary.unlink(missing_ok=True)
+            except (OSError, UnboundLocalError):
+                pass
     return result
 
 
@@ -532,7 +611,7 @@ def asr_stage(run: Path, config: dict, paths: dict):
     if config["asr"] == "whisper_cpp":
         prefix = run / "raw/whisper"
         prefix.parent.mkdir(exist_ok=True)
-        command([paths["asr_runtime"]["path"], "-m", paths["asr"]["path"], "-f", str(run / "canonical.wav"), "-l", "auto", "-t", "4", "-ng", "-oj", "-of", str(prefix), "-np"], run / "logs/asr.log")
+        command([paths["asr_runtime"]["path"], "-m", paths["asr"]["path"], "-f", str(run / "canonical.wav"), "-l", "auto", "-t", str(inference_threads()), "-ng", "-oj", "-of", str(prefix), "-np"], run / "logs/asr.log")
         result = read(prefix.with_suffix(".json"))
         for item in result.get("transcription", []):
             offsets = item["offsets"]
@@ -543,9 +622,9 @@ def asr_stage(run: Path, config: dict, paths: dict):
         import sherpa_onnx
         import numpy as np
         if config["asr"] == "sensevoice_onnx":
-            recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=4, use_itn=True)
+            recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=inference_threads(), use_itn=True)
         else:
-            recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=4)
+            recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(model=paths["asr"]["path"], tokens=paths["asr_tokens"]["path"], num_threads=inference_threads())
         previous_text = ""
         with wave.open(str(run / "canonical.wav"), "rb") as audio:
             for c in chunks:
@@ -765,7 +844,8 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
         dump(run / "minutes.json", empty_minutes(lang))
         return
     lines = [f'{s["id"]} [{s["start_ms"]}-{s["end_ms"]} ms] {",".join(s["speaker_ids"]) or "unknown"}: {s["text"]}' for s in transcript["segments"]]
-    # A short source window keeps each model invocation inside the CPU context budget.
+    # Keep source windows at the configured quality baseline; do not silently
+    # change the prompt scope based on the machine running the task.
     groups = []
     current = []
     size = 0
@@ -790,7 +870,7 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
         if config["summary"] == "llama_cpp_mobile":
             chat_prompt += "<think>\n\n</think>\n"
         max_tokens = int(token_limit or config.get("summary_max_tokens", 1000 if config["summary"] == "llama_cpp_mobile" else 1200))
-        args = [paths["summary_runtime"]["path"], "-m", paths["summary"]["path"], "-p", chat_prompt, "-n", str(max_tokens), "-c", "8192", "-t", "4", "--temp", "0", "--no-display-prompt", "-no-cnv", "--grammar-file", str(grammar_path), "-ngl", "0"]
+        args = [paths["summary_runtime"]["path"], "-m", paths["summary"]["path"], "-p", chat_prompt, "-n", str(max_tokens), "-c", "8192", "-t", str(inference_threads()), "--temp", "0", "--no-display-prompt", "-no-cnv", "--grammar-file", str(grammar_path), "-ngl", "0"]
         p = command(args, run / "logs" / f"{label}.log", timeout=1800)
         raw_path = run / "raw" / f"{label}.txt"
         raw_path.parent.mkdir(exist_ok=True)
@@ -819,7 +899,9 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
                 validate_minutes(provisional, transcript, lang)
                 return candidate
             except DemoError as e:
-                if attempt + 1 == attempts:
+                # A timed-out or failed native process will not be repaired by
+                # repeating the same expensive invocation. Retry only bad JSON.
+                if e.code not in ("SUMMARY_SCHEMA_INVALID", "EVIDENCE_REF_INVALID") or attempt + 1 == attempts:
                     raise
                 problem = f"\nYour prior JSON failed validation: {e.code}: {e}. Valid segment IDs: {', '.join(sorted(allowed_ids))}. Correct the structure and references; return the complete object again."
         raise DemoError("SUMMARY_SCHEMA_INVALID", "Repair exhausted")
@@ -1032,7 +1114,7 @@ def cli():
     if args.json_preflight:
         if not args.runtime_manifest or any((args.probe_input_json, args.request_file, args.events_jsonl, args.setup, args.resume, args.input)):
             raise DemoError("ARGUMENT_CONFLICT", "Preflight requires only --runtime-manifest")
-        print(json.dumps(product_preflight_json(product_runtime(args.runtime_manifest)), separators=(",", ":")))
+        print(json.dumps(product_preflight_json(product_runtime(args.runtime_manifest), allow_cached_assets=True), separators=(",", ":")))
         return 0
     if args.request_file or args.events_jsonl:
         if not args.request_file or not args.runtime_manifest or not args.events_jsonl or any(

@@ -91,6 +91,22 @@
               "source_url": { "type": "string", "format": "uri", "pattern": "^https://" },
               "source_revision": { "type": "string", "minLength": 1 },
               "source_type": { "type": "string", "minLength": 1 },
+              "alternate_sources": {
+                "type": "array",
+                "maxItems": 3,
+                "uniqueItems": true,
+                "description": "Optional signed fallback URLs for the same bytes and SHA-256. Runtime validates immutable revisions and approved hosts.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["source_url", "source_revision", "source_type"],
+                  "properties": {
+                    "source_url": { "type": "string", "format": "uri", "pattern": "^https://" },
+                    "source_revision": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+                    "source_type": { "type": "string", "minLength": 1 }
+                  }
+                }
+              },
               "license_id": { "type": "string", "minLength": 1 },
               "license_notice": { "type": "string", "minLength": 1 },
               "redistribution_record_id": { "type": "string", "minLength": 1 }
