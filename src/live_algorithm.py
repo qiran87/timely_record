@@ -1,0 +1,328 @@
+"""Pure, bounded decisions for the isolated live transcription experiment.
+
+No audio or probability matrix is serialized by this module. Thresholds are
+experiment parameters, not calibrated speaker confidence scores.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+import math
+import re
+from typing import Iterable
+
+SAMPLE_RATE = 16000
+
+
+@dataclass(frozen=True)
+class AlgorithmConfig:
+    vad_on: float = 0.5
+    tail_silence_ms: int = 350
+    min_speech_ms: int = 250
+    speaker_on: float = 0.55
+    speaker_off: float = 0.35
+    speaker_margin: float = 0.20
+    speaker_min_frames: int = 3
+    speaker_hysteresis_ms: int = 160
+    max_segment_ms: int = 8000
+    decode_context_ms: int = 500
+    second_decode_budget_ms: int = 1000
+    pcm_limit_samples: int = 17 * SAMPLE_RATE
+    input_queue_limit_samples: int = 2 * SAMPLE_RATE
+    nemo_poll_ms: int = 200
+
+    def digest(self) -> str:
+        return sha256(json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class LiveOverloaded(RuntimeError):
+    pass
+
+
+class CanonicalFrameClock:
+    """Reject rate/sequence discontinuities and bound 16 kHz clock drift.
+
+    A source adapter must resample exactly once before passing the canonical
+    sample count. This contract does not itself resample microphone audio.
+    """
+
+    def __init__(self):
+        self.input_rate = None
+        self.next_seq = 0
+        self.next_input = 0
+        self.next_canonical = 0
+
+    def accept(self, seq: int, input_sample_start: int, input_rate: int,
+               input_count: int, canonical_count: int) -> tuple[int, int]:
+        if input_rate <= 0 or input_count <= 0 or canonical_count <= 0:
+            raise ValueError("Invalid input or canonical frame geometry")
+        if self.input_rate is None:
+            self.input_rate = input_rate
+        if (input_rate != self.input_rate or seq != self.next_seq or
+                input_sample_start != self.next_input):
+            raise ValueError("Input rate or sample clock changed within session")
+        expected_end = round((input_sample_start + input_count) * SAMPLE_RATE / input_rate)
+        actual_end = self.next_canonical + canonical_count
+        if abs(expected_end - actual_end) > 1:
+            raise ValueError("Resampling drift exceeds one canonical sample")
+        start = self.next_canonical
+        self.next_seq += 1
+        self.next_input += input_count
+        self.next_canonical = actual_end
+        return start, actual_end
+
+
+class PcmWindow:
+    """A fixed-capacity mono PCM ring; referenced samples are never evicted."""
+
+    def __init__(self, capacity: int):
+        import numpy as np
+        if not 0 < capacity <= 17 * SAMPLE_RATE:
+            raise ValueError("PCM capacity must be within 17 seconds")
+        self.data = np.empty(capacity, dtype=np.float32)
+        self.capacity = capacity
+        self.start = 0
+        self.end = 0
+
+    def append(self, sample_start: int, samples) -> None:
+        import numpy as np
+        values = np.asarray(samples, dtype=np.float32)
+        if values.ndim != 1 or sample_start != self.end or not np.isfinite(values).all():
+            raise ValueError("PCM must be contiguous mono samples")
+        if self.end - self.start + len(values) > self.capacity:
+            raise LiveOverloaded("LIVE_OVERLOADED: PCM hard limit reached")
+        index = self.end % self.capacity
+        first = min(len(values), self.capacity - index)
+        self.data[index:index + first] = values[:first]
+        if first < len(values):
+            self.data[:len(values) - first] = values[first:]
+        self.end += len(values)
+
+    def read(self, start: int, end: int):
+        import numpy as np
+        if not self.start <= start <= end <= self.end:
+            raise ValueError("PCM range has been released or not captured")
+        a, b = start % self.capacity, end % self.capacity
+        if end == start:
+            return np.empty(0, dtype=np.float32)
+        if a < b:
+            return self.data[a:b].copy()
+        return np.concatenate((self.data[a:], self.data[:b]))
+
+    def release_before(self, sample_end: int) -> None:
+        if not self.start <= sample_end <= self.end:
+            raise ValueError("Invalid release point")
+        self.start = sample_end
+
+    @property
+    def retained_samples(self) -> int:
+        return self.end - self.start
+
+
+def ms_start(sample: int) -> int:
+    return sample * 1000 // SAMPLE_RATE
+
+
+def ms_end(sample: int) -> int:
+    return math.ceil(sample * 1000 / SAMPLE_RATE)
+
+
+def vad_absolute_range(epoch_start: int, local_start: int, length: int,
+                       active_start: int | None = None) -> tuple[int, int]:
+    """Map Sherpa VAD's reset-relative sample offset to session time."""
+    if min(epoch_start, local_start, length) < 0:
+        raise ValueError("Negative VAD sample index")
+    start = epoch_start + local_start
+    end = start + length
+    if active_start is not None:
+        if active_start < 0 or active_start > end:
+            raise ValueError("Invalid active VAD start")
+        start = min(start, active_start)
+    return start, end
+
+
+def speaker_evidence(frames: Iterable[tuple[int, tuple[float, ...]]],
+                     frame_seconds: float, start: int, end: int,
+                     config: AlgorithmConfig,
+                     missing_ranges: Iterable[tuple[int, int]] = ()) -> dict:
+    """Conservative acoustic label for one range, including sequential changes.
+
+    Frames are indexed from session start. A full-span dominant label is never
+    assigned when two stable speakers appear in sequence.
+    """
+    if any(start < gap_end and end > gap_start for gap_start, gap_end in missing_ranges):
+        return {"speaker_ids": [], "speaker_status": "unknown",
+                "flags": ["speaker_evidence_gap"], "change_points": [],
+                "micro_turn_candidates": []}
+    selected = []
+    previous_label = None
+    previous_sample = None
+    for index, probabilities in frames:
+        sample = round(index * frame_seconds * SAMPLE_RATE)
+        if not start <= sample < end:
+            continue
+        if previous_sample is not None and sample - previous_sample > round(1.5 * frame_seconds * SAMPLE_RATE):
+            previous_label = None
+        previous_sample = sample
+        ranked = sorted(enumerate(probabilities), key=lambda pair: pair[1], reverse=True)
+        if not ranked:
+            continue
+        if len(ranked) > 1 and ranked[1][1] >= config.speaker_on and ranked[0][1] >= config.speaker_on:
+            selected.append((sample, "overlap", tuple(f"speaker_{j + 1}" for j, p in ranked if p >= config.speaker_on)))
+            previous_label = None
+        elif ranked[0][1] >= config.speaker_on and (len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= config.speaker_margin):
+            previous_label = f"speaker_{ranked[0][0] + 1}"
+            selected.append((sample, previous_label, ()))
+        elif (previous_label is not None and
+              probabilities[int(previous_label.split("_")[1]) - 1] >= config.speaker_off and
+              probabilities[int(previous_label.split("_")[1]) - 1] >= ranked[0][1] and
+              all(p < config.speaker_on for j, p in ranked
+                  if f"speaker_{j + 1}" != previous_label)):
+            selected.append((sample, previous_label, ()))
+        else:
+            selected.append((sample, None, ()))
+            previous_label = None
+    runs = []
+    for sample, label, supported in selected:
+        if (runs and runs[-1][2] == label and
+                sample - runs[-1][4] <= round(1.5 * frame_seconds * SAMPLE_RATE)):
+            runs[-1][1] += 1
+            runs[-1][3].update(supported)
+            runs[-1][4] = sample
+        else:
+            runs.append([sample, 1, label, set(supported), sample])
+    stable_frames = max(config.speaker_min_frames,
+                        math.ceil(config.speaker_hysteresis_ms / (frame_seconds * 1000)))
+    stable_runs = [r for r in runs if r[2] and r[2] != "overlap" and r[1] >= stable_frames]
+    stable = {r[2] for r in stable_runs}
+    overlap_runs = [r for r in runs if r[2] == "overlap" and r[1] >= stable_frames]
+    micro = [{"sample_start": r[0],
+              "sample_end": r[0] + round(r[1] * frame_seconds * SAMPLE_RATE),
+              "speaker_status": "unknown", "speaker_candidate": r[2]}
+             for r in runs if r[2] and r[2] != "overlap"
+             and config.speaker_min_frames <= r[1] < stable_frames]
+    if overlap_runs:
+        overlap_speakers = set().union(*(run[3] for run in overlap_runs))
+        return {"speaker_ids": sorted(overlap_speakers), "speaker_status": "overlap",
+                "flags": ["text_attribution_uncertain"], "change_points": [],
+                "micro_turn_candidates": micro}
+    if len(stable) > 1:
+        changes = [current[0] for previous, current in zip(stable_runs, stable_runs[1:])
+                   if current[2] != previous[2]]
+        return {"speaker_ids": [], "speaker_status": "unknown",
+                "flags": ["multi_speaker_segment"], "change_points": changes,
+                "micro_turn_candidates": micro}
+    if len(stable) == 1:
+        # A brief second voice may be real; do not turn it into the primary
+        # speaker's words even if it cannot yet be assigned a stable ID.
+        other_micro = [r for r in micro if r["speaker_candidate"] not in stable]
+        if other_micro:
+            return {"speaker_ids": [], "speaker_status": "unknown",
+                    "flags": ["short_interjection_uncertain"], "change_points": [],
+                    "micro_turn_candidates": micro}
+        return {"speaker_ids": sorted(stable), "speaker_status": "assigned",
+                "flags": [], "change_points": [], "micro_turn_candidates": micro}
+    return {"speaker_ids": [], "speaker_status": "unknown",
+            "flags": ["speaker_uncertain"], "change_points": [],
+            "micro_turn_candidates": micro}
+
+
+def confirmed_group(source_event_id: str, start: int, end: int, raw_text: str,
+                    evidence: dict, config: AlgorithmConfig) -> dict:
+    """One source event yields one conservative authoritative segment.
+
+    Independent A/B/A decoding may replace this *before* submission only after
+    a quality gate has been established from labeled data. Never split words by
+    character position or append a second decode after submission.
+    """
+    if not 0 <= start < end or end - start > config.max_segment_ms * SAMPLE_RATE // 1000:
+        raise ValueError("Invalid candidate range")
+    return {"source_event_id": source_event_id,
+            "algorithm_config_sha256": config.digest(),
+            "segments": [{"segment_id": f"{source_event_id}:1", "sample_start": start,
+                          "sample_end": end, "start_ms": ms_start(start), "end_ms": ms_end(end),
+                          "raw_asr_text": raw_text, "timestamp_source": "chunk_core_approximate",
+                          "speaker_ids": evidence["speaker_ids"],
+                          "speaker_status": evidence["speaker_status"],
+                          "flags": list(evidence["flags"])}]}
+
+
+def verified_split_group(source_event_id: str, start: int, end: int, main_text: str,
+                         parts: list[dict], config: AlgorithmConfig) -> dict | None:
+    """Accept an acoustic A/B[/A] split only with independent, matching ASR.
+
+    Each part must be independently decoded from a disjoint physical interval.
+    A duplicate word spoken twice survives; a duplicate decoder hypothesis
+    cannot create a second source event because concatenation must match the
+    joint decode. Any ambiguity returns None for conservative single-segment
+    submission. This is an A1 candidate rule pending labeled A2 validation.
+    """
+    if not 2 <= len(parts) <= 3 or not 0 <= start < end:
+        return None
+    cursor = start
+    segments = []
+    previous_speaker = None
+    for index, part in enumerate(parts, 1):
+        if part.get("sample_start") != cursor or not cursor < part.get("sample_end", cursor) <= end:
+            return None
+        evidence = part.get("speaker_evidence", {})
+        speakers = evidence.get("speaker_ids", [])
+        if evidence.get("speaker_status") != "assigned" or len(speakers) != 1:
+            return None
+        if index > 1 and speakers[0] == previous_speaker:
+            return None
+        text = part.get("independent_asr_text", "")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        segments.append({"segment_id": f"{source_event_id}:{index}",
+                         "sample_start": cursor, "sample_end": part["sample_end"],
+                         "start_ms": ms_start(cursor), "end_ms": ms_end(part["sample_end"]),
+                         "raw_asr_text": text, "timestamp_source": "chunk_core_approximate",
+                         "speaker_ids": speakers, "speaker_status": "assigned", "flags": []})
+        cursor = part["sample_end"]
+        previous_speaker = speakers[0]
+    if cursor != end:
+        return None
+    normalize = lambda text: re.sub(r"[^\w\u3400-\u9fff]", "", text, flags=re.UNICODE).lower()
+    if normalize("".join(s["raw_asr_text"] for s in segments)) != normalize(main_text):
+        return None
+    return {"source_event_id": source_event_id, "algorithm_config_sha256": config.digest(),
+            "segments": segments, "split_evidence": "independent_nonoverlap_asr_and_stable_acoustic"}
+
+
+def readable_projection(segment: dict) -> dict:
+    """Editing disabled until labeled holdout precision is accepted."""
+    return {"source_seg_ids": [segment["segment_id"]], "cleaned_text": segment["raw_asr_text"],
+            "edit_ops": [], "cleaner_version": "disabled-pending-A2", "review_flags": []}
+
+
+def cleanup_candidates(segment: dict) -> list[dict]:
+    """Return review-only span hints without editing or deleting raw text.
+
+    These literal patterns are not a production disfluency classifier. A2
+    human labels must determine false positives before any edit policy exists.
+    """
+    value = segment["raw_asr_text"]
+    candidates = []
+    for pattern, kind in ((r"(?<!\w)(?:嗯|呃|啊)(?=[，。！？、\s]|$)", "filler"),
+                          (r"就是就是", "possible_repetition")):
+        for match in re.finditer(pattern, value):
+            candidates.append({"source_seg_id": segment["segment_id"],
+                               "start_char": match.start(), "end_char": match.end(),
+                               "kind": kind, "state": "experimental_unverified",
+                               "applied": False})
+    return sorted(candidates, key=lambda item: (item["start_char"], item["end_char"]))
+
+
+def relation_candidate(before: dict, inserted: dict, after: dict | None = None) -> dict:
+    """Preserve provenance and uncertainty; do not infer a relationship from text."""
+    ids = [before["segment_id"], inserted["segment_id"]]
+    if after is not None:
+        ids.append(after["segment_id"])
+    return {"relation_id": "relation:" + sha256("|".join(ids).encode()).hexdigest()[:16],
+            "algorithm_version": "live.algorithm.a1",
+            "anchor_seg_id": ids[0], "inserted_seg_id": ids[1],
+            "response_seg_id": ids[2] if len(ids) == 3 else None,
+            "type": "unknown", "relation_state": "unknown",
+            "adoption_status": "unresolved", "evidence_refs": ids}

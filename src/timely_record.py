@@ -163,8 +163,12 @@ def product_runtime(path: str) -> dict:
         value = read(candidate)
     except (OSError, ValueError) as e:
         raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest is not readable JSON") from e
-    if not isinstance(value, dict) or value.get("schema_version") != "runtime_manifest.v1" or value.get("protocol_major") != 1:
+    if not isinstance(value, dict) or value.get("schema_version") not in ("runtime_manifest.v1", "runtime_manifest.v2") or value.get("protocol_major") != 1:
         raise DemoError("RUNTIME_MANIFEST_INVALID", "Runtime manifest schema or protocol is unsupported")
+    if value["schema_version"] == "runtime_manifest.v2":
+        root = value.get("managed_data_root")
+        if not isinstance(root, str) or not Path(root).is_absolute() or not Path(root).is_dir() or Path(root).is_symlink():
+            raise DemoError("RUNTIME_MANIFEST_INVALID", "Live data root is invalid")
     # Private application cache; never accept a cache path from the runtime JSON.
     value["_preflight_cache_path"] = str(candidate.parent / "model-preflight-cache.v1.json")
     return value
@@ -1085,6 +1089,10 @@ def cli():
     parser.add_argument("--probe-input-json", action="store_true")
     parser.add_argument("--json-preflight", action="store_true")
     parser.add_argument("--request-file")
+    parser.add_argument("--live-session", action="store_true")
+    parser.add_argument("--live-session-request")
+    parser.add_argument("--finalize-live-task", nargs="?", const="__REQUEST_FILE__")
+    parser.add_argument("--live-config-json", action="store_true")
     parser.add_argument("--runtime-manifest")
     parser.add_argument("--events-jsonl", action="store_true")
     parser.add_argument("--setup", action="store_true")
@@ -1099,6 +1107,40 @@ def cli():
     parser.add_argument("--num-speakers", type=int, help="Exact count of distinguishable voices in the recording (1–8), including audible background speakers; omit for automatic estimation")
     parser.add_argument("--resume")
     args = parser.parse_args()
+    if args.live_config_json:
+        if any((args.live_session, args.live_session_request, args.finalize_live_task, args.runtime_manifest,
+            args.protocol_version, args.probe_input_json, args.json_preflight,
+            args.request_file, args.events_jsonl, args.setup, args.resume)):
+            raise DemoError("ARGUMENT_CONFLICT", "Live config query takes no other product arguments")
+        from live_algorithm import AlgorithmConfig
+        print(json.dumps({"schema_version": "live.config.v1", "asr_strategy_id": "B1",
+                          "algorithm_config_sha256": AlgorithmConfig().digest()}, separators=(",", ":")))
+        return 0
+    if args.live_session or args.live_session_request:
+        if (not args.runtime_manifest or args.live_session and (not args.request_file or args.live_session_request)
+            or args.live_session_request and args.request_file or any((args.protocol_version, args.probe_input_json,
+            args.json_preflight, args.finalize_live_task, args.events_jsonl, args.setup, args.resume,
+            args.input, args.pipeline, args.output_dir, args.config))):
+            raise DemoError("ARGUMENT_CONFLICT", "Live session requires only request and runtime manifest")
+        from live_session import execute as live_execute
+        runtime = product_runtime(args.runtime_manifest)
+        if args.live_session and runtime["schema_version"] != "runtime_manifest.v2":
+            raise DemoError("RUNTIME_MANIFEST_INVALID", "Live session requires runtime manifest v2")
+        return live_execute(args.request_file if args.live_session else args.live_session_request, runtime)
+    if args.finalize_live_task:
+        if (not args.runtime_manifest or args.finalize_live_task == "__REQUEST_FILE__" and not args.request_file
+            or args.finalize_live_task != "__REQUEST_FILE__" and args.request_file
+            or any((args.live_session, args.live_session_request, args.protocol_version,
+            args.probe_input_json, args.json_preflight, args.events_jsonl,
+            args.setup, args.resume, args.input, args.pipeline, args.output_dir, args.config))):
+            raise DemoError("ARGUMENT_CONFLICT", "Live finalizer requires only request and runtime manifest")
+        from live_finalize import execute as finalize_live
+        runtime = product_runtime(args.runtime_manifest)
+        if args.finalize_live_task == "__REQUEST_FILE__" and runtime["schema_version"] != "runtime_manifest.v2":
+            raise DemoError("RUNTIME_MANIFEST_INVALID", "Live finalizer requires runtime manifest v2")
+        return finalize_live(sys.modules[__name__],
+                             args.request_file if args.finalize_live_task == "__REQUEST_FILE__" else args.finalize_live_task,
+                             runtime)
     if args.protocol_version:
         if any((args.probe_input_json, args.json_preflight, args.request_file, args.runtime_manifest, args.events_jsonl)):
             raise DemoError("ARGUMENT_CONFLICT", "Version query does not accept other product arguments")

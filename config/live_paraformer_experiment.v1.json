@@ -1,0 +1,35 @@
+{
+  "schema_version": "live.model-experiment.v1",
+  "status": "local-experiment-only",
+  "model_id": "sherpa-onnx-streaming-paraformer-bilingual-zh-en-int8",
+  "local_snapshot_id": "c9d662eca7ca87765078148501659faa24e842ed",
+  "upstream_revision_verified": false,
+  "model_card": "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en",
+  "model_documentation": "https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-paraformer/paraformer-models.html",
+  "public_archive_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2",
+  "public_archive_bytes": 1047319737,
+  "anonymous_archive_head_verified": "2026-11-11",
+  "archive_sha256_verified": false,
+  "license_declared_on_model_card": "apache-2.0",
+  "source_model": "https://www.modelscope.cn/models/damo/speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online/summary",
+  "sample_rate": 16000,
+  "timestamps_supported": false,
+  "files": [
+    {
+      "name": "encoder.int8.onnx",
+      "bytes": 165462184,
+      "sha256": "81a70226a8934e6ed92aa1d4fc486b428b5398e2f2619ed4897b7294cab90e9a"
+    },
+    {
+      "name": "decoder.int8.onnx",
+      "bytes": 71664561,
+      "sha256": "f3cca9f77bb9d93c8fcbfb63ae617b6b1ee96818df3aa3b151c40658fe38594f"
+    },
+    {
+      "name": "tokens.txt",
+      "bytes": 75756,
+      "sha256": "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6"
+    }
+  ],
+  "distribution_gate": "Archive checksum, upstream revision, full license chain and platform packaging must be verified before production model catalog admission."
+}

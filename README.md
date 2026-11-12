@@ -26,6 +26,8 @@ PC 回退配置的运行命令示例：
 
 生成内容仍需对照原录音人工复核；仓库不包含用户会议录音或其输出文件。
 
+实时转写的独立算法探针及人工标注评估命令见[实验说明](docs/live_algorithm_probe.md)。核心另有生产协议入口 `--live-session --request-file <绝对路径> --runtime-manifest <绝对路径>` 和 `--finalize-live-task --request-file <绝对路径> --runtime-manifest <绝对路径>`；两者要求 `runtime_manifest.v2` 固定受管数据根，前者通过 stdin 接收内存 PCM、stdout 发送事件，后者只读取已核验文字日志。麦克风权限、任务数据库和界面由桌面应用负责；核心仍可用 `./.venv-demo/bin/python -m unittest discover -s tests -v` 独立验证。内部联调通过不代表模型效果或公开分发已获验收。
+
 可选参数：`--summary-lang zh|en|bilingual`（默认双语）、`--meeting-date YYYY-MM-DD`、`--timezone`、`--num-speakers 1..8`（已知**录音中所有清晰可辨声音的总人数**时才传；不传即自动估计，并非“主要讨论者人数”）、`--target host|android`（必须符合实际环境）。中断后用 `./run_demo.sh --resume <run_dir>`；修改模型、程序或输入后应新建 run，不在旧 run 中混用。
 
 ## 环境

@@ -1,0 +1,120 @@
+"""Real local-model smoke: no microphone, no audio file is written by core."""
+import json
+import struct
+import subprocess
+import tempfile
+import unittest
+import uuid
+import wave
+from pathlib import Path
+
+import numpy as np
+
+from src.live_algorithm import AlgorithmConfig
+from src.live_journal import read_prefix
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE = ROOT.parent
+BASE = WORKSPACE / "timely_record_apps/.local-dev-data/models/pc-offline/internal-test-v1"
+PREVIEW = ROOT / "model_store/desktop/asr-paraformer-streaming-bilingual-zh-en/c9d662eca7ca87765078148501659faa24e842ed"
+SPEAKER = ROOT / "deps_store/build/nemo-speech-release/extracted/nemo-speech-0.3.0-macos-x86_64-cpu/bin/nemo-speech"
+
+
+def frame(kind, payload):
+    return struct.pack('<4sBBHI', b'TRL1', 1, kind, 0, len(payload)) + payload
+
+
+@unittest.skipUnless(BASE.is_dir() and PREVIEW.is_dir() and SPEAKER.is_file(), "local models unavailable")
+class LiveSessionIntegrationTests(unittest.TestCase):
+    def test_v2_rejects_request_outside_bound_data_root_before_loading_models(self):
+        with tempfile.TemporaryDirectory(prefix='timely-live-root-check-') as directory:
+            data = Path(directory)
+            other = data / 'other'; other.mkdir()
+            runtime = data / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2',
+                'protocol_major': 1, 'managed_data_root': str(other)}))
+            request = data / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live.session.request.v1',
+                'managed_data_root': str(data)}))
+            result = subprocess.run([str(ROOT / '.venv-demo/bin/python'), str(ROOT / 'src/timely_record.py'),
+                '--live-session', '--request-file', str(request), '--runtime-manifest', str(runtime)],
+                capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'LIVE_PATH_INVALID', result.stderr)
+            self.assertFalse((data / 'runs').exists())
+
+    def test_real_models_accept_silence_and_persist_only_text_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="timely-live-session-") as directory:
+            data = Path(directory)
+            job, run, session = (str(uuid.uuid4()) for _ in range(3))
+            runtime = data / "runtime.json"
+            runtime.write_text(json.dumps({"schema_version": "runtime_manifest.v2", "protocol_major": 1,
+                "managed_data_root": str(data),
+                "model_root": str(BASE), "speaker_runner_command": [str(SPEAKER)]}))
+            request = data / "request.json"
+            request.write_text(json.dumps({"schema_version": "live.session.request.v1",
+                "job_id": job, "run_id": run, "session_id": session, "capture_index": 1,
+                "managed_data_root": str(data), "remaining_capture_ms": 10000,
+                "asr_strategy_id": "B1", "algorithm_config_sha256": AlgorithmConfig().digest(),
+                "preview_model_root": str(PREVIEW)}))
+            start = frame(1, json.dumps({"session_id": session}).encode())
+            pcm = bytes(1600 * 4)
+            audio = b''.join(frame(2, struct.pack('<16sQQIBBI', uuid.UUID(session).bytes,
+                seq, seq * 1600, 16000, 1, 1, 1600) + pcm) for seq in range(10))
+            stop = frame(3, json.dumps({"session_id": session, "reason_code": "USER_PAUSED"}).encode())
+            process = subprocess.run([str(ROOT / '.venv-demo/bin/python'), str(ROOT / 'src/timely_record.py'),
+                '--live-session', '--request-file', str(request), '--runtime-manifest', str(runtime)],
+                input=start + audio + stop, capture_output=True, timeout=180)
+            self.assertEqual(process.returncode, 0, process.stderr.decode(errors='replace'))
+            events = [json.loads(line) for line in process.stdout.splitlines()]
+            self.assertEqual([item['kind'] for item in events], ['ready', 'started', 'stopped'])
+            journal = data / 'runs' / job / run / 'live_transcript.journal.v1.jsonl'
+            prefix = read_prefix(journal)
+            self.assertEqual(prefix['seq'], 2)
+            self.assertEqual(prefix['hash'], events[-1]['journal_hash'])
+            self.assertEqual([p.name for p in journal.parent.iterdir()], [journal.name])
+
+    def test_real_speech_produces_durable_original_text_without_pcm_file(self):
+        audio_path = ROOT / 'runs/probes/chinese_12s.wav'
+        if not audio_path.is_file():
+            self.skipTest('local 12-second smoke fixture unavailable')
+        with tempfile.TemporaryDirectory(prefix='timely-live-speech-') as directory:
+            data = Path(directory)
+            job, run, session = (str(uuid.uuid4()) for _ in range(3))
+            runtime = data / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2', 'protocol_major': 1,
+                'managed_data_root': str(data),
+                'model_root': str(BASE), 'speaker_runner_command': [str(SPEAKER)]}))
+            request = data / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live.session.request.v1',
+                'job_id': job, 'run_id': run, 'session_id': session, 'capture_index': 1,
+                'managed_data_root': str(data), 'remaining_capture_ms': 20000,
+                'asr_strategy_id': 'B1', 'algorithm_config_sha256': AlgorithmConfig().digest(),
+                'preview_model_root': str(PREVIEW)}))
+            with wave.open(str(audio_path)) as source:
+                self.assertEqual((source.getnchannels(), source.getframerate(), source.getsampwidth()), (1, 16000, 2))
+                pcm = np.frombuffer(source.readframes(source.getnframes()), dtype='<i2').astype('<f4') / 32768
+            frames = []
+            for seq, start in enumerate(range(0, len(pcm), 1600)):
+                chunk = pcm[start:start + 1600]
+                frames.append(frame(2, struct.pack('<16sQQIBBI', uuid.UUID(session).bytes,
+                    seq, start, 16000, 1, 1, len(chunk)) + chunk.astype('<f4').tobytes()))
+            payload = frame(1, json.dumps({'session_id': session}).encode()) + b''.join(frames) + \
+                frame(3, json.dumps({'session_id': session, 'reason_code': 'USER_PAUSED'}).encode())
+            result = subprocess.run([str(ROOT / '.venv-demo/bin/python'), str(ROOT / 'src/timely_record.py'),
+                '--live-session', '--request-file', str(request), '--runtime-manifest', str(runtime)],
+                input=payload, capture_output=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            finals = [event for event in events if event['kind'] == 'final']
+            self.assertGreater(len(finals), 0)
+            self.assertTrue(any('二期' in part['raw_asr_text'] or '工程' in part['raw_asr_text']
+                for event in finals for part in event['segments']))
+            journal = data / 'runs' / job / run / 'live_transcript.journal.v1.jsonl'
+            prefix = read_prefix(journal)
+            self.assertFalse(prefix['damaged'])
+            self.assertEqual([p.name for p in journal.parent.iterdir()], [journal.name])
+
+
+if __name__ == '__main__':
+    unittest.main()

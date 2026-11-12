@@ -1,0 +1,100 @@
+import json
+import subprocess
+import tempfile
+import unittest
+import uuid
+from hashlib import sha256
+from pathlib import Path
+
+from src.live_journal import JournalWriter, canonical
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LiveFinalizeTests(unittest.TestCase):
+    def test_no_speech_commits_three_text_files_and_idempotent_manifest(self):
+        with tempfile.TemporaryDirectory(prefix='timely-live-final-') as directory:
+            root = Path(directory)
+            job, capture_run, session, final_run, command = (str(uuid.uuid4()) for _ in range(5))
+            journal = root / 'runs' / job / capture_run / 'live_transcript.journal.v1.jsonl'
+            with JournalWriter(journal) as writer:
+                writer.append('started', {'session_id': session})
+                last = writer.append('stopped', {'reason_code': 'USER_FINISHED',
+                    'previous_seq': writer.seq, 'previous_hash': writer.hash,
+                    'canonical_sample_end': 16000})
+            frozen = [{'capture_index': 1, 'session_id': session, 'run_id': capture_run,
+                'journal_seq': last['seq'], 'journal_hash': last['entry_hash']}]
+            text_hash = sha256(canonical(frozen)).hexdigest()
+            output = root / 'outputs' / job / final_run
+            request = root / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live_task.finalize.request.v1',
+                'job_id': job, 'command_id': command, 'final_run_id': final_run,
+                'managed_data_root': str(root), 'summary_lang': 'zh',
+                'output_dir': str(output), 'text_input_hash': text_hash,
+                'ordered_capture_sessions': [{'capture_index': 1, 'session_id': session,
+                    'run_id': capture_run, 'close_state': 'stopped',
+                    'expected_journal_seq': last['seq'], 'expected_journal_hash': last['entry_hash']}] }))
+            runtime = root / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2',
+                'protocol_major': 1, 'managed_data_root': str(root)}))
+            command_line = [str(ROOT / '.venv-demo/bin/python'), str(ROOT / 'src/timely_record.py'),
+                '--finalize-live-task', '--request-file', str(request), '--runtime-manifest', str(runtime)]
+            partial = root / 'runs' / job / final_run
+            partial.mkdir(parents=True)
+            (partial / 'incomplete.txt').write_text('unpublished')
+            output.mkdir(parents=True)
+            (output / 'incomplete.txt').write_text('unpublished')
+            first = subprocess.run(command_line, capture_output=True, text=True, timeout=30)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertFalse((partial / 'incomplete.txt').exists())
+            result = json.loads(first.stdout)
+            self.assertEqual(result['outcome'], 'committed')
+            self.assertEqual(len(list(output.iterdir())), 3)
+            manifest = json.loads((root / 'runs' / job / final_run / 'run_manifest.json').read_text())
+            self.assertEqual(manifest['status'], 'completed_no_speech')
+            self.assertEqual(manifest['audio_available'], False)
+            second = subprocess.run(command_line, capture_output=True, text=True, timeout=30)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(json.loads(second.stdout)['output_manifest_sha256'], result['output_manifest_sha256'])
+            other = root / 'other'; other.mkdir()
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2',
+                'protocol_major': 1, 'managed_data_root': str(other)}))
+            rejected = subprocess.run(command_line, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn('LIVE_PATH_INVALID', rejected.stderr)
+
+    def test_asr_empty_gap_cannot_be_reported_as_no_speech_success(self):
+        with tempfile.TemporaryDirectory(prefix='timely-live-empty-asr-') as directory:
+            root = Path(directory)
+            job, capture_run, session, final_run, command = (str(uuid.uuid4()) for _ in range(5))
+            journal = root / 'runs' / job / capture_run / 'live_transcript.journal.v1.jsonl'
+            with JournalWriter(journal) as writer:
+                writer.append('started', {'session_id': session})
+                writer.append('gap', {'reason_code': 'ASR_EMPTY',
+                    'canonical_sample_start': 0, 'canonical_sample_end': 16000})
+                last = writer.append('stopped', {'reason_code': 'USER_FINISHED',
+                    'previous_seq': writer.seq, 'previous_hash': writer.hash,
+                    'canonical_sample_end': 16000})
+            frozen = [{'capture_index': 1, 'session_id': session, 'run_id': capture_run,
+                'journal_seq': last['seq'], 'journal_hash': last['entry_hash']}]
+            output = root / 'outputs' / job / final_run
+            request = root / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live_task.finalize.request.v1',
+                'job_id': job, 'command_id': command, 'final_run_id': final_run,
+                'managed_data_root': str(root), 'summary_lang': 'zh',
+                'output_dir': str(output), 'text_input_hash': sha256(canonical(frozen)).hexdigest(),
+                'ordered_capture_sessions': [{'capture_index': 1, 'session_id': session,
+                    'run_id': capture_run, 'close_state': 'stopped',
+                    'expected_journal_seq': last['seq'], 'expected_journal_hash': last['entry_hash']}] }))
+            runtime = root / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2', 'protocol_major': 1,
+                'managed_data_root': str(root)}))
+            result = subprocess.run([str(ROOT / '.venv-demo/bin/python'),
+                str(ROOT / 'src/timely_record.py'), '--finalize-live-task', '--request-file', str(request),
+                '--runtime-manifest', str(runtime)], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
