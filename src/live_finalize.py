@@ -120,7 +120,10 @@ def execute(core, request_path: str, runtime: dict) -> int:
     if not path.is_absolute() or not path.is_file() or path.is_symlink():
         raise LiveFinalizeError('LIVE_FINALIZE_REQUEST_INVALID')
     request = json.loads(path.read_text(encoding='utf-8'))
-    if request.get('schema_version') != 'live_task.finalize.request.v1':
+    archived = request.get('schema_version') == 'live_task.finalize.request.v2'
+    if request.get('schema_version') not in ('live_task.finalize.request.v1',
+                                             'live_task.finalize.request.v2') or (archived and
+            request.get('audio_policy') != 'archived'):
         raise LiveFinalizeError('LIVE_FINALIZE_REQUEST_INVALID')
     if (runtime.get('schema_version') == 'runtime_manifest.v2' and
             request.get('managed_data_root') != runtime.get('managed_data_root')):
@@ -148,7 +151,8 @@ def execute(core, request_path: str, runtime: dict) -> int:
         if (manifest.get('command_id') == request['command_id'] and
             manifest.get('text_input_hash') == text_hash and
             manifest.get('status') in ('completed', 'completed_with_warnings', 'completed_no_speech')):
-            print(json.dumps({'schema_version': 'live_task.finalize.result.v1', 'final_run_id': final_id,
+            print(json.dumps({'schema_version': 'live_task.finalize.result.v2' if archived else
+                'live_task.finalize.result.v1', 'final_run_id': final_id,
                 'text_input_hash': text_hash, 'outcome': 'committed',
                 'output_manifest_sha256': _digest(manifest_path)}, separators=(',', ':')))
             return 0
@@ -209,11 +213,15 @@ def execute(core, request_path: str, runtime: dict) -> int:
             segment['speaker_status'] = payload['speaker_status']
             legacy[index]['speaker_ids'] = payload['speaker_ids']
             legacy[index]['speaker_status'] = payload['speaker_status']
-    transcript = {'schema_version': '2.0', 'source_kind': 'live_microphone',
-                  'audio_persisted': False, 'audio_available': False, 'input_sha256': None,
+    transcript = {'schema_version': '3.0' if archived else '2.0',
+                  'source_kind': 'live_microphone', 'input_sha256': None,
                   'text_input_hash': text_hash, 'capture_sessions': [
                       {key: value for key, value in capture.items() if key != 'entries'} for capture in frozen],
                   'segments': segments}
+    if archived:
+        transcript.update(audio_policy='archived', audio_owner='timely_record_apps')
+    else:
+        transcript.update(audio_persisted=False, audio_available=False)
     _atomic_json(run / 'transcript.json', transcript)
     _atomic_json(run / 'readable_blocks.v2.json', {'schema_version': 'readable_blocks.v2',
         'blocks': [{'block_id': f'block_{index:04d}', 'source_refs': [ref_map[f'seg_{index:04d}']],
@@ -286,15 +294,22 @@ def execute(core, request_path: str, runtime: dict) -> int:
     status = 'completed_no_speech' if not segments else 'completed_with_warnings' if has_gap or any(
         c['close_state'] == 'recovered_prefix' for c in frozen) or any(
         s['speaker_status'] != 'assigned' for s in segments) else 'completed'
-    manifest = {'schema_version': '3.0', 'source_kind': 'live_microphone', 'job_id': job_id,
+    manifest = {'schema_version': '4.0' if archived else '3.0',
+        'source_kind': 'live_microphone', 'job_id': job_id,
         'run_id': final_id, 'command_id': request['command_id'], 'text_input_hash': text_hash,
-        'status': status, 'audio_persisted': False, 'audio_available': False,
+        'status': status,
         'input_sha256': None, 'output_dir': str(output), 'output_hashes': hashes,
         'artifact_hashes': {name: _digest(run / name) for name in
             ('transcript.json', 'minutes.json', 'readable_blocks.v2.json')},
         'manifest_revision': 1, 'finished_at': datetime.now(timezone.utc).isoformat()}
+    if archived:
+        manifest.update(audio_policy='archived', audio_owner='timely_record_apps',
+                        audio_persisted_by_core=False)
+    else:
+        manifest.update(audio_persisted=False, audio_available=False)
     _atomic_json(manifest_path, manifest)
-    print(json.dumps({'schema_version': 'live_task.finalize.result.v1', 'final_run_id': final_id,
+    print(json.dumps({'schema_version': 'live_task.finalize.result.v2' if archived else
+        'live_task.finalize.result.v1', 'final_run_id': final_id,
         'text_input_hash': text_hash, 'outcome': 'committed',
         'output_manifest_sha256': _digest(manifest_path)}, separators=(',', ':')))
     return 0

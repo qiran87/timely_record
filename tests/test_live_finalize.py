@@ -12,6 +12,45 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LiveFinalizeTests(unittest.TestCase):
+    def test_archived_text_contract_uses_v4_without_claiming_core_owns_audio(self):
+        with tempfile.TemporaryDirectory(prefix='timely-live-archived-') as directory:
+            root = Path(directory)
+            job, capture_run, session, final_run, command = (str(uuid.uuid4()) for _ in range(5))
+            journal = root / 'runs' / job / capture_run / 'live_transcript.journal.v1.jsonl'
+            with JournalWriter(journal) as writer:
+                writer.append('started', {'session_id': session})
+                last = writer.append('stopped', {'reason_code': 'USER_FINISHED',
+                    'previous_seq': writer.seq, 'previous_hash': writer.hash,
+                    'canonical_sample_end': 16000})
+            frozen = [{'capture_index': 1, 'session_id': session, 'run_id': capture_run,
+                'journal_seq': last['seq'], 'journal_hash': last['entry_hash']}]
+            output = root / 'outputs' / job / final_run
+            request = root / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live_task.finalize.request.v2',
+                'audio_policy': 'archived', 'job_id': job, 'command_id': command,
+                'final_run_id': final_run, 'managed_data_root': str(root), 'summary_lang': 'zh',
+                'output_dir': str(output), 'text_input_hash': sha256(canonical(frozen)).hexdigest(),
+                'ordered_capture_sessions': [{'capture_index': 1, 'session_id': session,
+                    'run_id': capture_run, 'close_state': 'stopped',
+                    'expected_journal_seq': last['seq'], 'expected_journal_hash': last['entry_hash']}]}))
+            runtime = root / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2', 'protocol_major': 1,
+                'managed_data_root': str(root)}))
+            command_line = [str(ROOT / '.venv-demo/bin/python'), str(ROOT / 'src/timely_record.py'),
+                '--finalize-live-task', '--request-file', str(request), '--runtime-manifest', str(runtime)]
+            result = subprocess.run(command_line, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['schema_version'], 'live_task.finalize.result.v2')
+            run = root / 'runs' / job / final_run
+            manifest = json.loads((run / 'run_manifest.json').read_text())
+            transcript = json.loads((run / 'transcript.json').read_text())
+            self.assertEqual(manifest['schema_version'], '4.0')
+            self.assertEqual(transcript['schema_version'], '3.0')
+            self.assertEqual(manifest['audio_owner'], 'timely_record_apps')
+            self.assertNotIn('audio_available', manifest)
+            self.assertNotIn('audio_persisted', transcript)
+            self.assertEqual(subprocess.run(command_line, capture_output=True, text=True, timeout=30).returncode, 0)
+
     def test_no_speech_commits_three_text_files_and_idempotent_manifest(self):
         with tempfile.TemporaryDirectory(prefix='timely-live-final-') as directory:
             root = Path(directory)
