@@ -49,7 +49,12 @@ class LiveFinalizeTests(unittest.TestCase):
             self.assertEqual(manifest['audio_owner'], 'timely_record_apps')
             self.assertNotIn('audio_available', manifest)
             self.assertNotIn('audio_persisted', transcript)
+            (output / 'meeting_recording.wav').write_bytes(b'app-owned-audio')
+            (output / 'audio_archive.v1.json').write_text('{"owner":"apps"}')
             self.assertEqual(subprocess.run(command_line, capture_output=True, text=True, timeout=30).returncode, 0)
+            self.assertEqual((output / 'meeting_recording.wav').read_bytes(), b'app-owned-audio')
+            self.assertEqual(set(manifest['output_hashes']), {
+                'meeting_transcript.md', 'meeting_readable_transcript.md', 'meeting_minutes.md'})
 
     def test_no_speech_commits_three_text_files_and_idempotent_manifest(self):
         with tempfile.TemporaryDirectory(prefix='timely-live-final-') as directory:
