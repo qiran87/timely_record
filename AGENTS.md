@@ -7,6 +7,13 @@
 - Pin model and dependency versions in the repository's configuration and lock files. Verify source, license, hash, target platform, and actual local files before declaring an asset ready.
 - Inspect `model_store/` and `deps_store/` on every new task; the user's manual downloads may have changed since this file was written. Verify actual files, hashes, Git commits, and target platform before using them.
 
+## Keep the strategy optimization register current
+
+- Read [the strategy optimization register](docs/strategy_optimization_register.md) before changing ASR, VAD/cutting, speaker handling, text revisions, hotword rules, alignment, readable transcript grouping, audio review, summary prompts/filters, model selection, or a latency budget. This applies to an experiment as well as a change intended for the default path.
+- At the start of every new strategy iteration, add or update an entry with a stable ID, first-recorded date, affected chain/output, baseline and candidate methods, planned evidence and rollback condition. After testing, record both gains and regressions, sample/reference limitations, quality and latency numbers (or explicitly `not measured`), final decision, and reason. Do not delete a failed strategy or silently relabel a source experiment as a baseline improvement.
+- Track deployment independently: source experiment, source default, apps consumer, exact frozen engine, and exact installer. State the artifact path, platform, version/hash and real verification before marking an installer as containing or accepting a strategy. A compiled module's presence alone is not an end-to-end pass. Preserve explicit `pending user decision` when the user has reserved the adoption decision.
+- Keep recordings, transcript text, user word lists, machine paths, and detailed private evaluations under `../private_planning/`; the register may point to workspace-local evidence but must not copy sensitive content into this repository. For any later publication, review the register and full Git history under the repository privacy rules below.
+
 ## Core scope and contracts
 
 - Maintain the offline inference pipeline, model adapter interfaces, reference CLI, versioned input/request and event contracts, `transcript.json`, run/model manifests, three Markdown output formats, error codes, historical-run compatibility, and independent offline tests. Keep `run_demo.sh`, `setup.sh`, `evaluate.sh`, and the standalone CLI usable as the core evolves.

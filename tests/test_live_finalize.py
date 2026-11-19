@@ -3,15 +3,44 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+import sys
 from hashlib import sha256
 from pathlib import Path
 
 from src.live_journal import JournalWriter, canonical
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from live_finalize import build_live_readable_blocks
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class LiveFinalizeTests(unittest.TestCase):
+    def test_readable_blocks_group_continuous_speaker_without_crossing_gap_or_capture(self):
+        def segment(name, capture, start, end, text, status='assigned', speaker='speaker_1'):
+            return {'id': name, 'session_id': f's{capture}', 'capture_index': capture,
+                'canonical_sample_start': start, 'canonical_sample_end': end,
+                'start_ms': start // 16, 'end_ms': end // 16,
+                'raw_asr_text': text, 'speaker_status': status,
+                'speaker_ids': [speaker] if status == 'assigned' else []}
+        segments = [segment('a', 1, 0, 128000, '今'),
+            segment('b', 1, 128000, 160000, '天开会'),
+            segment('c', 1, 160000, 192000, '嗯', 'overlap'),
+            segment('d', 1, 192000, 208000, '后续'),
+            segment('e', 1, 224000, 240000, '安排'),
+            segment('f', 1, 240000, 256000, '另一位', speaker='speaker_2'),
+            segment('g', 2, 0, 16000, '继续')]
+        frozen = [{'capture_index': 1, 'entries': [{'kind': 'gap',
+            'payload': {'canonical_sample_start': 208000,
+                        'canonical_sample_end': 224000}}]},
+            {'capture_index': 2, 'entries': []}]
+        blocks = build_live_readable_blocks(segments, frozen)
+        self.assertEqual([block['text'] for block in blocks],
+                         ['今天开会', '嗯', '后续', '安排', '另一位', '继续'])
+        self.assertEqual([len(block['source_refs']) for block in blocks], [2, 1, 1, 1, 1, 1])
+        self.assertEqual([ref['segment_id'] for block in blocks
+                          for ref in block['source_refs']], [item['id'] for item in segments])
+
     def test_archived_text_contract_uses_v4_without_claiming_core_owns_audio(self):
         with tempfile.TemporaryDirectory(prefix='timely-live-archived-') as directory:
             root = Path(directory)

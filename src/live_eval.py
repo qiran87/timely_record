@@ -11,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import re
+import unicodedata
 
 EVENT_CLASSES = ("backchannel", "completion", "rapid_change", "overlap",
                  "disfluency_or_repair", "code_switch")
@@ -33,6 +34,19 @@ def _tokens(value: str, language: str) -> list[str]:
     if language == "en":
         return re.findall(r"[a-z]+|[0-9]+", value.lower())
     raise ValueError("language must be zh or en")
+
+
+def eval_units_v1(value: str) -> dict[str, list[str]]:
+    """Separate Han CER, Latin WER and numeric spans for mixed speech.
+
+    The legacy ``transcript`` fields remain for existing probe consumers;
+    these axes prevent Latin words from disappearing inside a zh evaluation.
+    No display transcript is normalized or rewritten.
+    """
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return {"han_characters": re.findall(r"[\u3400-\u9fff]", normalized),
+            "latin_words": re.findall(r"[a-z]+", normalized),
+            "number_spans": re.findall(r"[0-9]+", normalized)}
 
 
 def _percentile(values: list[float], fraction: float):
@@ -144,6 +158,13 @@ def evaluate(report: dict, annotations: dict) -> dict:
                                 "edits": edits,
                                 "error_rate": edits / len(reference)
                                 if reference else None}
+    axes = {}
+    for axis in ("han_characters", "latin_words", "number_spans"):
+        reference = [token for segment in truth for token in eval_units_v1(segment["text"])[axis]]
+        hypothesis = [token for segment in predicted for token in eval_units_v1(segment["raw_asr_text"])[axis]]
+        edits = _distance(reference, hypothesis)
+        axes[axis] = {"reference_units": len(reference), "edits": edits,
+                      "error_rate": edits / len(reference) if reference else None}
     targets = annotations.get("preview_targets", [])
     for target in targets:
         if not 0 <= target["sample_end"] <= report["metrics"]["audio_ms"] * 16 + 16:
@@ -171,7 +192,9 @@ def evaluate(report: dict, annotations: dict) -> dict:
             "quality_gate_reason": None if eligible else "A2 requires two reviewers and 20 labeled events per class; independent holdout is additionally required for automated-cleaning or relation approval",
             "source_audio_sha256": report["source_audio_sha256"],
             "mode": report["mode"], "truth_segments": len(truth), "event_counts": counts,
-            "transcript": transcript, "speaker": _speaker_score(truth, predicted),
+            "transcript": transcript,
+            "transcript_axes": {"normalization_version": "eval_normalization.v1", **axes},
+            "speaker": _speaker_score(truth, predicted),
             "preview": {"targets": len(targets), "missed": missed,
                         "p50_ms": _percentile(preview_latencies, .5),
                         "p95_ms": _percentile(preview_latencies, .95)},

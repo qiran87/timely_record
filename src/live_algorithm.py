@@ -36,6 +36,21 @@ class AlgorithmConfig:
         return sha256(json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class WholeSpanConfig(AlgorithmConfig):
+    """Opt-in longer final-ASR span; B1/B2 hashes and behavior stay fixed."""
+
+    max_segment_ms: int = 10000
+
+
+@dataclass(frozen=True)
+class LiveB2Config(AlgorithmConfig):
+    """B2 hotword capability marker; retain the validated eight-second cut."""
+
+    cut_policy: str = "hard_8s_v1"
+    hotword_policy: str = "explicit_hotwords_v1"
+
+
 class LiveOverloaded(RuntimeError):
     pass
 
@@ -126,6 +141,27 @@ def ms_start(sample: int) -> int:
 
 def ms_end(sample: int) -> int:
     return math.ceil(sample * 1000 / SAMPLE_RATE)
+
+
+def bounded_quiet_cut(samples, absolute_start: int, limit_samples: int) -> int:
+    """Choose the quietest 200-ms neighborhood in the final 2 s of a span.
+
+    This is a cut candidate, not a claim that silence or a sentence boundary
+    was detected. A caller must still preserve every sample after the cut.
+    """
+    import numpy as np
+    pcm = np.asarray(samples, dtype=np.float32)
+    if pcm.ndim != 1 or limit_samples <= 2 * SAMPLE_RATE or len(pcm) < limit_samples:
+        raise ValueError("Invalid bounded cut input")
+    earliest = limit_samples - 2 * SAMPLE_RATE
+    latest = limit_samples
+    candidates = []
+    for point in range(earliest, latest + 1, 320):
+        if point - 1600 < 0 or point + 1600 > len(pcm):
+            continue
+        window = pcm[point - 1600:point + 1600]
+        candidates.append((float(np.mean(window * window)), point))
+    return absolute_start + (min(candidates)[1] if candidates else latest)
 
 
 def vad_absolute_range(epoch_start: int, local_start: int, length: int,

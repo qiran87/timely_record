@@ -1,10 +1,16 @@
 import json
 import unittest
 
-from src.live_eval import _speaker_score, evaluate
+from src.live_eval import _speaker_score, eval_units_v1, evaluate
 
 
 class LiveEvaluationTest(unittest.TestCase):
+    def test_mixed_language_axes_do_not_drop_latin_or_numbers(self):
+        self.assertEqual(eval_units_v1("药量 ABC １２.５mg"), {
+            "han_characters": ["药", "量"],
+            "latin_words": ["abc", "mg"],
+            "number_spans": ["12", "5"]})
+
     def test_overlapping_truth_speakers_are_scored_as_two_voices(self):
         truth = [{"sample_start": 0, "sample_end": 16000,
                   "speaker_ids": ["person_a", "person_b"]}]
@@ -41,6 +47,9 @@ class LiveEvaluationTest(unittest.TestCase):
         result = evaluate(report, annotations)
         self.assertEqual(result["transcript"]["zh"]["error_rate"], 0)
         self.assertEqual(result["transcript"]["en"]["error_rate"], 0)
+        self.assertEqual(result["transcript_axes"]["normalization_version"], "eval_normalization.v1")
+        self.assertEqual(result["transcript_axes"]["han_characters"]["reference_units"], 2)
+        self.assertEqual(result["transcript_axes"]["latin_words"]["reference_units"], 1)
         self.assertEqual(result["speaker"]["speaker_error_rate"], 1)
         self.assertEqual(result["preview"]["p95_ms"], "+Infinity")
         self.assertFalse(result["quality_gate_eligible"])

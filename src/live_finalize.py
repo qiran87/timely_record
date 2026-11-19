@@ -10,6 +10,7 @@ import shutil
 import uuid
 
 from live_journal import canonical, read_prefix
+from readable_transcript import display_text
 
 DOCUMENTS = ("meeting_transcript.md", "meeting_readable_transcript.md", "meeting_minutes.md")
 SECTIONS = (("abstract", "摘要"), ("topics", "主题"), ("decisions", "决定"),
@@ -49,6 +50,56 @@ def _digest(path):
     return h.hexdigest()
 
 
+def build_live_readable_blocks(segments, frozen, *, max_gap_ms=1500,
+                               max_span_ms=30000, max_chars=300):
+    """Group confirmed chunks for reading without changing their source text.
+
+    Acoustic chunks stay in the journal and transcript. A logical reading
+    block may cover several chunks only when one speaker and one capture are
+    certain, their times are ordered, and no recorded gap lies between them.
+    """
+    blocks = []
+    for capture in frozen:
+        capture_index = capture['capture_index']
+        gaps = [(entry['payload']['canonical_sample_start'],
+                 entry['payload']['canonical_sample_end'])
+                for entry in capture['entries'] if entry['kind'] == 'gap']
+        for item in segments:
+            if item['capture_index'] != capture_index:
+                continue
+            source_text = item.get('text', item['raw_asr_text'])
+            previous = blocks[-1] if blocks and blocks[-1]['capture_index'] == capture_index else None
+            source = {'session_id': item['session_id'], 'segment_id': item['id']}
+            can_merge = (previous is not None and
+                previous['speaker_status'] == item['speaker_status'] == 'assigned' and
+                len(item['speaker_ids']) == 1 and
+                previous['speaker_ids'] == item['speaker_ids'] and
+                0 <= item['canonical_sample_start'] - previous['_last_sample_end'] <= max_gap_ms * 16 and
+                item['end_ms'] - previous['start_ms'] <= max_span_ms and
+                previous['_chars'] + len(source_text) <= max_chars and
+                not any(a < item['canonical_sample_start'] and
+                        b > previous['_last_sample_end'] for a, b in gaps))
+            if can_merge:
+                previous['end_ms'] = item['end_ms']
+                previous['source_refs'].append(source)
+                previous['_parts'].append({'text': source_text})
+                previous['_last_sample_end'] = item['canonical_sample_end']
+                previous['_chars'] += len(source_text)
+            else:
+                blocks.append({'block_id': f'block_{len(blocks) + 1:04d}',
+                    'source_refs': [source], 'capture_index': capture_index,
+                    'start_ms': item['start_ms'], 'end_ms': item['end_ms'],
+                    'speaker_ids': item['speaker_ids'],
+                    'speaker_status': item['speaker_status'],
+                    '_parts': [{'text': source_text}],
+                    '_last_sample_end': item['canonical_sample_end'],
+                    '_chars': len(source_text)})
+    for block in blocks:
+        block['text'] = display_text(block.pop('_parts'))
+        del block['_last_sample_end'], block['_chars']
+    return blocks
+
+
 def freeze_input(request):
     root = Path(request['managed_data_root'])
     job_id = _uuid(request['job_id'])
@@ -66,10 +117,15 @@ def freeze_input(request):
         if session_id in seen:
             raise LiveFinalizeError('LIVE_SESSION_ORDER_INVALID')
         seen.add(session_id)
-        path = root / 'runs' / job_id / run_id / 'live_transcript.journal.v1.jsonl'
+        version = spec.get('journal_version', 1)
+        if version not in (1, 2):
+            raise LiveFinalizeError('LIVE_FINALIZE_REQUEST_INVALID')
+        path = root / 'runs' / job_id / run_id / f'live_transcript.journal.v{version}.jsonl'
         if any(parent.is_symlink() for parent in (path, path.parent, path.parent.parent)):
             raise LiveFinalizeError('LIVE_PATH_INVALID')
         prefix = read_prefix(path)
+        if version == 1 and any(entry['kind'] == 'text_revision' for entry in prefix['entries']):
+            raise LiveFinalizeError('JOURNAL_CORRUPT')
         if prefix['seq'] != spec.get('expected_journal_seq') or prefix['hash'] != spec.get('expected_journal_hash'):
             raise LiveFinalizeError('JOURNAL_WATERMARK_MISMATCH')
         if prefix['damaged'] and spec.get('close_state') != 'recovered_prefix':
@@ -81,7 +137,8 @@ def freeze_input(request):
         frozen.append({'capture_index': index, 'session_id': session_id, 'run_id': run_id,
                        'close_state': spec['close_state'], 'journal_seq': prefix['seq'],
                        'journal_hash': prefix['hash'], 'entries': prefix['entries'],
-                       'warning_codes': spec.get('warning_codes', [])})
+                       'warning_codes': spec.get('warning_codes', []),
+                       'journal_version': version})
     digest = sha256(canonical([{'capture_index': s['capture_index'], 'session_id': s['session_id'],
         'run_id': s['run_id'], 'journal_seq': s['journal_seq'], 'journal_hash': s['journal_hash']}
         for s in frozen])).hexdigest()
@@ -113,6 +170,31 @@ def _speaker_label(segment):
     if segment['speaker_status'] == 'overlap':
         return '多人同时说话 · 待核对'
     return '说话人待核对'
+
+
+def render_live_documents(transcript, readable_blocks, minutes):
+    segments = transcript['segments']
+    captures = transcript['capture_sessions']
+    documents = {
+        'meeting_transcript.md': '# 逐段转写\n\n' + ''.join(
+            ("上一采集段与本段之间未采集音频。\n\n" if capture['capture_index'] > 1 else '') +
+            f"## 采集段 {capture['capture_index']}\n\n" + ''.join(
+                f"- [{s['start_ms']/1000:.1f}–{s['end_ms']/1000:.1f} 秒] "
+                f"{_speaker_label(s)}：{s['text']}\n"
+                for s in segments if s['capture_index'] == capture['capture_index']) + '\n'
+            for capture in captures),
+        'meeting_readable_transcript.md': '# 连续发言稿\n\n' + ''.join(
+            ("上一采集段与本段之间未采集音频。\n\n" if capture['capture_index'] > 1 else '') +
+            f"## 采集段 {capture['capture_index']}\n\n" + ''.join(
+                f"**{_speaker_label(block)}**\n\n{block['text']}\n\n"
+                for block in readable_blocks if block['capture_index'] == capture['capture_index'])
+            for capture in captures),
+        'meeting_minutes.md': _render_minutes(minutes),
+    }
+    if not segments:
+        for name in ('meeting_transcript.md', 'meeting_readable_transcript.md'):
+            documents[name] += '\n本次录入没有可确认的语音文字。\n'
+    return documents
 
 
 def execute(core, request_path: str, runtime: dict) -> int:
@@ -185,6 +267,7 @@ def execute(core, request_path: str, runtime: dict) -> int:
                        'canonical_sample_end': part['canonical_sample_end'],
                        'start_ms': part['start_ms'], 'end_ms': part['end_ms'],
                        'raw_asr_text': part['raw_asr_text'], 'text': part['raw_asr_text'],
+                       'text_revision': 0,
                        'speaker_ids': part['speaker_ids'], 'speaker_status': part['speaker_status'],
                        'speaker_revision': part.get('speaker_revision', 0), 'language': 'mixed',
                        'flags': part.get('flags', [])}
@@ -193,6 +276,35 @@ def execute(core, request_path: str, runtime: dict) -> int:
                                'end_ms': part['end_ms'], 'speaker_ids': part['speaker_ids'],
                                'speaker_status': part['speaker_status'], 'language': 'mixed',
                                'text': part['raw_asr_text'], 'flags': part.get('flags', [])})
+    for capture in frozen:
+        for item in capture['entries']:
+            if item['kind'] != 'text_revision':
+                continue
+            payload = item['payload']
+            edits = payload.get('edits')
+            if (payload.get('schema_version') != 'live.text_revision.v1' or
+                    not isinstance(edits, list) or not 1 <= len(edits) <= 2):
+                raise LiveFinalizeError('JOURNAL_CORRUPT')
+            indexes = []
+            for edit in edits:
+                matches = [i for i, segment in enumerate(segments) if
+                    segment['session_id'] == capture['session_id'] and segment['id'] == edit.get('segment_id')]
+                if len(matches) != 1:
+                    raise LiveFinalizeError('JOURNAL_CORRUPT')
+                index = matches[0]
+                segment = segments[index]
+                if (edit.get('previous_revision') != segment['text_revision'] or
+                        edit.get('revision') != segment['text_revision'] + 1 or
+                        edit.get('before_sha256') != sha256(segment['text'].encode('utf-8')).hexdigest() or
+                        not isinstance(edit.get('text'), str) or not edit['text'].strip()):
+                    raise LiveFinalizeError('JOURNAL_CORRUPT')
+                indexes.append(index)
+            if len(set(indexes)) != len(indexes):
+                raise LiveFinalizeError('JOURNAL_CORRUPT')
+            for index, edit in zip(indexes, edits):
+                segments[index]['text'] = edit['text']
+                segments[index]['text_revision'] = edit['revision']
+                legacy[index]['text'] = edit['text']
     for capture in frozen:
         for item in capture['entries']:
             if item['kind'] != 'speaker_revision':
@@ -223,12 +335,9 @@ def execute(core, request_path: str, runtime: dict) -> int:
     else:
         transcript.update(audio_persisted=False, audio_available=False)
     _atomic_json(run / 'transcript.json', transcript)
+    readable_blocks = build_live_readable_blocks(segments, frozen)
     _atomic_json(run / 'readable_blocks.v2.json', {'schema_version': 'readable_blocks.v2',
-        'blocks': [{'block_id': f'block_{index:04d}', 'source_refs': [ref_map[f'seg_{index:04d}']],
-                    'capture_index': item['capture_index'], 'start_ms': item['start_ms'],
-                    'end_ms': item['end_ms'], 'text': item['raw_asr_text'],
-                    'speaker_ids': item['speaker_ids'], 'speaker_status': item['speaker_status']}
-                   for index, item in enumerate(segments, 1)]})
+        'blocks': readable_blocks})
     if legacy:
         _atomic_json(run / 'summary_input.json', {'schema_version': '1.0', 'input_sha256': text_hash,
             'duration_ms': sum(int(s['entries'][-1]['payload'].get('canonical_sample_end', 0) / 16)
@@ -254,25 +363,7 @@ def execute(core, request_path: str, runtime: dict) -> int:
             claim['segment_refs'] = [ref_map[id] for id in claim.pop('segment_ids', [])]
     minutes['source_kind'] = 'live_microphone'
     _atomic_json(run / 'minutes.json', minutes)
-    documents = {
-        'meeting_transcript.md': '# 逐段转写\n\n' + ''.join(
-            ("上一采集段与本段之间未采集音频。\n\n" if capture['capture_index'] > 1 else '') +
-            f"## 采集段 {capture['capture_index']}\n\n" + ''.join(
-                f"- [{s['start_ms']/1000:.1f}–{s['end_ms']/1000:.1f} 秒] "
-                f"{_speaker_label(s)}：{s['raw_asr_text']}\n"
-                for s in segments if s['capture_index'] == capture['capture_index']) + '\n'
-            for capture in frozen),
-        'meeting_readable_transcript.md': '# 连续发言稿\n\n' + ''.join(
-            ("上一采集段与本段之间未采集音频。\n\n" if capture['capture_index'] > 1 else '') +
-            f"## 采集段 {capture['capture_index']}\n\n" + ''.join(
-                f"**{_speaker_label(s)}**\n\n{s['raw_asr_text']}\n\n"
-                for s in segments if s['capture_index'] == capture['capture_index'])
-            for capture in frozen),
-        'meeting_minutes.md': _render_minutes(minutes),
-    }
-    if not segments:
-        for name in ('meeting_transcript.md', 'meeting_readable_transcript.md'):
-            documents[name] += '\n本次录入没有可确认的语音文字。\n'
+    documents = render_live_documents(transcript, readable_blocks, minutes)
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     staging = output.parent / f'.{final_id}.staging'
     if staging.exists():

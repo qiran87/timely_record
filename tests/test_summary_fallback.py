@@ -8,10 +8,51 @@ from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from timely_record import DemoError, command, filter_fragment_abstracts, summary_stage  # noqa: E402
+from timely_record import (DemoError, command, filter_fragment_abstracts,
+                           filter_unconfirmed_claims_a1b, summary_stage)  # noqa: E402
 
 
 class SummaryFallbackTests(unittest.TestCase):
+    def test_a1b_does_not_turn_conflicting_cues_into_a_decision(self):
+        transcript = {"segments": [{"id": "seg_0001",
+                                     "text": "有人同意该提案，另有人不同意，仍需讨论。"}]}
+        minutes = {"decisions": [{"claim_id": "c1", "segment_ids": ["seg_0001"]}],
+                   "action_items": []}
+        warnings = filter_unconfirmed_claims_a1b(minutes, transcript)
+        self.assertEqual(minutes["decisions"], [])
+        self.assertIn("ambiguous", warnings[0])
+
+    def test_a1_changes_only_window_prompt_and_keeps_existing_grammar_and_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcript = {"schema_version": "1.0", "duration_ms": 3000,
+                          "segments": [{"id": "seg_0001", "start_ms": 0, "end_ms": 3000,
+                                        "speaker_ids": [], "text": "如果条件满足，再安排复核。"}]}
+            paths = {"summary_runtime": {"path": "fake-runtime"},
+                     "summary": {"path": "fake-model"}}
+            prompts, grammars = [], []
+
+            def fake_command(args, log, timeout):
+                prompts.append(args[args.index("-p") + 1])
+                grammars.append(Path(args[args.index("--grammar-file") + 1]).read_text())
+                return SimpleNamespace(stdout=json.dumps({
+                    "abstract": [], "topics": [], "decisions": [], "action_items": [],
+                    "risks": [], "open_questions": []}))
+
+            with patch("timely_record.command", side_effect=fake_command):
+                for profile in ("baseline", "a1"):
+                    run = root / profile
+                    run.mkdir()
+                    (run / "transcript.json").write_text(json.dumps(transcript, ensure_ascii=False))
+                    summary_stage(run, {"summary": "llama_cpp_desktop"}, paths,
+                                  "zh", None, None, profile)
+            self.assertEqual(grammars[0], grammars[1])
+            self.assertIn("如果条件满足，再安排复核。", prompts[0])
+            self.assertIn("如果条件满足，再安排复核。", prompts[1])
+            self.assertNotEqual(prompts[0], prompts[1])
+            self.assertIn("总条目不超过 6 条", prompts[1])
+            self.assertNotIn("总条目不超过 6 条", prompts[0])
+
     def test_short_summary_preserves_output_budget_and_limits_threads(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
@@ -62,10 +103,10 @@ class SummaryFallbackTests(unittest.TestCase):
     def test_long_meeting_preserves_quality_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
-            transcript = {"schema_version": "1.0", "duration_ms": 217000,
+            transcript = {"schema_version": "1.0", "duration_ms": 225000,
                           "segments": [{"id": f"seg_{index:04d}", "start_ms": index * 2500,
                                         "end_ms": index * 2500 + 2000, "speaker_ids": ["speaker_1"],
-                                        "text": "工程招标范围及会议讨论。" * 2}
+                                        "text": "讨论待办事项、期限和依赖条件。" * 2}
                                        for index in range(1, 82)]}
             (run / "transcript.json").write_text(json.dumps(transcript, ensure_ascii=False))
             seen = []
@@ -112,7 +153,7 @@ class SummaryFallbackTests(unittest.TestCase):
 
     def test_long_meeting_drops_isolated_short_fragment(self):
         transcript = {"segments": [{"id": f"seg_{i:04d}",
-                                     "text": "太简单" if i == 1 else "有关工程范围的完整说明和背景信息。"}
+                                     "text": "太简单" if i == 1 else "有关待办事项的完整说明和背景信息。"}
                                     for i in range(1, 12)]}
         minutes = {"abstract": [
             {"claim_id": "short", "segment_ids": ["seg_0001"]},
@@ -129,7 +170,7 @@ class SummaryFallbackTests(unittest.TestCase):
                               {"id": "seg_0001", "start_ms": 0, "end_ms": 3000,
                                "speaker_ids": [], "text": "第一段讨论设计范围。"},
                               {"id": "seg_0002", "start_ms": 4000, "end_ms": 7000,
-                               "speaker_ids": [], "text": "第二段讨论工程范围。"}]}
+                               "speaker_ids": [], "text": "第二段讨论完成条件。"}]}
             (run / "transcript.json").write_text(json.dumps(transcript, ensure_ascii=False))
 
             def candidate(segment_id, text):
@@ -143,7 +184,7 @@ class SummaryFallbackTests(unittest.TestCase):
                 if label == "summary_001":
                     value = candidate("seg_0001", "讨论设计范围")
                 elif label == "summary_002":
-                    value = candidate("seg_0002", "讨论工程范围")
+                    value = candidate("seg_0002", "讨论完成条件")
                 else:
                     value = '{"abstract":['
                 return SimpleNamespace(stdout=value)

@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 from src.live_algorithm import (AlgorithmConfig, CanonicalFrameClock, LiveOverloaded, PcmWindow,
-                                cleanup_candidates, confirmed_group, readable_projection,
+                                bounded_quiet_cut, cleanup_candidates, confirmed_group, readable_projection,
                                 relation_candidate, speaker_evidence,
                                 vad_absolute_range, verified_split_group)
 
@@ -12,6 +12,15 @@ from src.live_algorithm import (AlgorithmConfig, CanonicalFrameClock, LiveOverlo
 class LiveAlgorithmTest(unittest.TestCase):
     def setUp(self):
         self.cfg = AlgorithmConfig()
+
+    def test_bounded_quiet_cut_keeps_a_contiguous_short_tail(self):
+        pcm = np.ones(12 * 16000, dtype=np.float32) * .2
+        pcm[9 * 16000:9 * 16000 + 4000] = 0
+        cut = bounded_quiet_cut(pcm, 500, 10 * 16000)
+        self.assertGreaterEqual(cut, 500 + 8 * 16000)
+        self.assertLessEqual(cut, 500 + 10 * 16000)
+        self.assertEqual(len(pcm[:cut - 500]) + len(pcm[cut - 500:]), len(pcm))
+        self.assertLess(np.max(np.abs(pcm[cut - 500 - 1600:cut - 500 + 1600])), .01)
 
     def test_ring_wrap_and_hard_limit_preserve_referenced_pcm(self):
         ring = PcmWindow(160)

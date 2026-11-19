@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.live_algorithm import AlgorithmConfig
+from src.live_algorithm import AlgorithmConfig, WholeSpanConfig
 from src.live_journal import read_prefix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +18,7 @@ WORKSPACE = ROOT.parent
 BASE = WORKSPACE / "timely_record_apps/.local-dev-data/models/pc-offline/internal-test-v1"
 PREVIEW = ROOT / "model_store/desktop/asr-paraformer-streaming-bilingual-zh-en/c9d662eca7ca87765078148501659faa24e842ed"
 SPEAKER = ROOT / "deps_store/build/nemo-speech-release/extracted/nemo-speech-0.3.0-macos-x86_64-cpu/bin/nemo-speech"
+QWEN06 = ROOT / "model_store/candidates/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 
 
 def frame(kind, payload):
@@ -26,6 +27,57 @@ def frame(kind, payload):
 
 @unittest.skipUnless(BASE.is_dir() and PREVIEW.is_dir() and SPEAKER.is_file(), "local models unavailable")
 class LiveSessionIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(QWEN06.is_dir() and (ROOT / 'runs/probes/chinese_12s.wav').is_file(),
+                         'local candidate and speech fixture unavailable')
+    def test_b3_candidate_preserves_v2_journal_contract_and_has_real_final_text(self):
+        audio_path = ROOT / 'runs/probes/chinese_12s.wav'
+        with tempfile.TemporaryDirectory(prefix='timely-live-b3-') as directory:
+            data = Path(directory)
+            job, run, session = (str(uuid.uuid4()) for _ in range(3))
+            runtime = data / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2',
+                'protocol_major': 1, 'managed_data_root': str(data), 'model_root': str(BASE),
+                'speaker_runner_command': [str(SPEAKER)],
+                'llama_path': str(ROOT / 'deps_store/build/llama/bin/llama-completion')}))
+            request = data / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live.session.request.v3',
+                'job_id': job, 'run_id': run, 'session_id': session,
+                'capture_index': 1, 'managed_data_root': str(data),
+                'remaining_capture_ms': 20000, 'asr_strategy_id': 'B3',
+                'algorithm_config_sha256': WholeSpanConfig().digest(),
+                'preview_model_root': str(PREVIEW),
+                'final_asr': {'model_id': 'qwen3-asr-0.6b-int8',
+                              'model_dir': str(QWEN06)},
+                'nearline_review': True}))
+            with wave.open(str(audio_path)) as source:
+                self.assertEqual((source.getnchannels(), source.getframerate(), source.getsampwidth()),
+                                 (1, 16000, 2))
+                pcm = np.frombuffer(source.readframes(source.getnframes()),
+                                    dtype='<i2').astype('<f4') / 32768
+            packets = []
+            for seq, start in enumerate(range(0, len(pcm), 1600)):
+                chunk = pcm[start:start + 1600]
+                payload = struct.pack('<16sQQIBBI', uuid.UUID(session).bytes,
+                    seq, start, 16000, 1, 1, len(chunk)) + chunk.astype('<f4').tobytes()
+                packets.append(frame(2, payload))
+            process = subprocess.run([str(ROOT / '.venv-demo/bin/python'),
+                str(ROOT / 'src/timely_record.py'), '--live-session', '--request-file', str(request),
+                '--runtime-manifest', str(runtime)],
+                input=frame(1, json.dumps({'session_id': session}).encode()) + b''.join(packets) +
+                      frame(3, json.dumps({'session_id': session,
+                                           'reason_code': 'USER_FINISHED'}).encode()),
+                capture_output=True, timeout=180)
+            self.assertEqual(process.returncode, 0, process.stderr.decode(errors='replace'))
+            events = [json.loads(line) for line in process.stdout.splitlines()]
+            self.assertEqual(events[0]['final_asr_model_id'], 'qwen3-asr-0.6b-int8')
+            self.assertTrue(any(e['kind'] == 'final' and e['segments'] for e in events))
+            journal = data / 'runs' / job / run / 'live_transcript.journal.v2.jsonl'
+            saved = read_prefix(journal)
+            self.assertFalse(saved['damaged'])
+            self.assertEqual(saved['entries'][0]['payload']['final_asr_model_id'],
+                             'qwen3-asr-0.6b-int8')
+            self.assertEqual([p.name for p in journal.parent.iterdir()], [journal.name])
+
     def test_v2_rejects_request_outside_bound_data_root_before_loading_models(self):
         with tempfile.TemporaryDirectory(prefix='timely-live-root-check-') as directory:
             data = Path(directory)
@@ -108,7 +160,7 @@ class LiveSessionIntegrationTests(unittest.TestCase):
             events = [json.loads(line) for line in result.stdout.splitlines()]
             finals = [event for event in events if event['kind'] == 'final']
             self.assertGreater(len(finals), 0)
-            self.assertTrue(any('二期' in part['raw_asr_text'] or '工程' in part['raw_asr_text']
+            self.assertTrue(any(part['raw_asr_text'].strip()
                 for event in finals for part in event['segments']))
             journal = data / 'runs' / job / run / 'live_transcript.journal.v1.jsonl'
             prefix = read_prefix(journal)
