@@ -30,7 +30,7 @@ from live_asr import ParaformerPreview, SenseVoiceFinal
 from live_asr_models import MODEL_FILES, OfflineFinalASR, LocalASRError, verify_candidate_assets
 from live_journal import JournalWriter
 from live_nearline import chosen_edits, intra_candidates, seam_candidate, seam_risk, strong_acoustic_choice, text_hash
-from live_context_review import propose_revision, speaker_gate
+from live_context_review import propose_revision, propose_local_seam_revision, speaker_gate
 from live_hotwords import ExactHotwords, HotwordConfigError
 from boundary_lexical import comparable
 from live_boundary_review import choose_with_context
@@ -39,8 +39,9 @@ from live_speaker_turn import SpeakerTurnTracker, TurnPolicy
 from live_aligner_client import LiveAlignerClient, LiveAlignerError
 from live_word_attribution import (align_text_bytes, attribute_words, split_source_spans,
                                   validate_span_edit, rebase_edge_spans,
+                                  rebase_edge_spans_with_tokens,
                                   recover_rebased_edge_acoustic,
-                                  is_monotonic_speaker_refinement)
+                                  is_monotonic_speaker_refinement, refine_unknown_spans)
 
 MAGIC = b"TRL1"
 HEADER = struct.Struct("<4sBBHI")
@@ -262,7 +263,12 @@ class LiveSession:
                              'mixed_source_reviews': 0, 'direct_budget_skips': 0,
                              'fallback_budget_skips': 0, 'cold_fallback_skipped': 0,
                              'text_rebases': 0, 'edge_acoustic_relabels': 0,
-                             'tail_refreshes': 0,
+                             'tail_refreshes': 0, 'revised_refresh_enqueued': 0,
+                             'revised_refresh_attempts': 0,
+                             'revised_refresh_no_tokens': 0,
+                             'revised_refresh_projection_unavailable': 0,
+                             'revised_refresh_no_promotion': 0,
+                             'revised_refresh_invalid': 0,
                              'model_load_ms': 0, 'alignment_ms': [],
                              'focus_attempts': 0, 'focus_accepted': 0,
                              'asr_timestamps_used': 0, 'fallback_alignment_used': 0}
@@ -437,18 +443,81 @@ class LiveSession:
         latest = (fresh[-1][0] + 1) * self.turn_tracker.frame_samples
         pending = deque()
         for item in self.pending_tail_refresh:
-            if latest < item['end']:
-                if self.clock.next_canonical <= item['end'] + 2 * 16000:
-                    pending.append(item)
-                continue
             parts = [self.recent_segments.get(identifier) for identifier in item['ids']]
-            if self.span_job and self.clock.next_canonical <= item['end'] + 2 * 16000:
+            revised = (len(parts) == 1 and parts[0] is not None and
+                       parts[0]['text'] != parts[0].get('raw_asr_text', parts[0]['text']))
+            horizon = 2 * 16000
+            if self.clock.next_canonical > item['end'] + horizon:
+                continue
+            if latest < item.get('ready_sample', item['end']):
+                pending.append(item)
+                continue
+            if revised and latest < item.get('next_attempt_sample', 0):
+                pending.append(item)
+                continue
+            if self.span_job:
                 pending.append(item)
             elif (not self.span_job and all(part is not None and part.get('speaker_spans')
                         for part in parts)):
-                self._schedule_span_review(parts, item['start'], item['end'],
-                                           force_direct=True, refine_only=True)
+                if revised:
+                    self._refresh_revised_source_spans(parts[0])
+                    # Nemo may deliver a short overlapping turn after the
+                    # first successful refresh. Recheck at most every 400 ms
+                    # while this revised source remains in bounded memory.
+                    item['next_attempt_sample'] = latest + 400 * 16
+                    pending.append(item)
+                else:
+                    self._schedule_span_review(parts, item['start'], item['end'],
+                                               force_direct=True, refine_only=True)
         self.pending_tail_refresh = pending
+
+    def _refresh_revised_source_spans(self, target):
+        """Recheck raw ASR token times after a bounded edge text revision."""
+        self.span_metrics['revised_refresh_attempts'] += 1
+        tokens = self.timed_source_tokens.get(target['segment_id'], [])
+        if not tokens or not target.get('speaker_spans'):
+            self.span_metrics['revised_refresh_no_tokens'] += 1
+            return False
+        raw = target['raw_asr_text']
+        runs = list(self.turn_recent_runs) + self.turn_tracker.snapshot()
+        try:
+            original = attribute_words(raw, tokens, runs, merge=False,
+                turn_boundaries=tuple(event['sample_start'] for event in self.turn_confirmed
+                                      if target['canonical_sample_start'] <= event['sample_start'] <
+                                      target['canonical_sample_end']),
+                boundary_guard_ms=self.config.boundary_guard_ms,
+                group_short_asr_tokens=True,
+                same_speaker_bridge_ms=self.config.same_speaker_bridge_ms)
+            projected = rebase_edge_spans_with_tokens(
+                raw, target['text'], original, tokens,
+                target['canonical_sample_start'], target['canonical_sample_end'],
+                compact=False)
+            if projected is None:
+                self.span_metrics['revised_refresh_projection_unavailable'] += 1
+                return False
+            refined = refine_unknown_spans(target['speaker_spans'], projected)
+            if refined is None:
+                self.span_metrics['revised_refresh_no_promotion'] += 1
+                return False
+            edit = {'segment_id': target['segment_id'],
+                    'previous_revision': target.get('speaker_span_revision', 0),
+                    'revision': target.get('speaker_span_revision', 0) + 1,
+                    'base_text_revision': target['text_revision'],
+                    'base_text_sha256': text_hash(target['text']), 'spans': refined}
+            validate_span_edit(target, edit)
+        except ValueError:
+            self.span_metrics['revised_refresh_invalid'] += 1
+            return False
+        payload = {'schema_version': 'live.speaker_span_revision.v1',
+                   'policy_id': 'acoustic_raw_token_refresh_v1', 'edits': [edit]}
+        saved = self.journal.append('speaker_span_revision', payload)
+        target['speaker_spans'] = refined
+        target['speaker_span_revision'] = edit['revision']
+        self._emit('speaker_span_revision', edits=[edit], policy_id=payload['policy_id'],
+                   journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+        self.span_metrics['tail_refreshes'] += 1
+        self.span_metrics['published'] += 1
+        return True
 
     def _schedule_span_review(self, segments, start, end, asr_tokens=None,
                               *, force_direct=False, refine_only=False):
@@ -754,6 +823,11 @@ class LiveSession:
                                      target['canonical_sample_start'],
                                      target['canonical_sample_end'])
             if not spans:
+                spans = rebase_edge_spans_with_tokens(
+                    old_text, target['text'], old_spans,
+                    self.timed_source_tokens.get(edit['segment_id'], []),
+                    target['canonical_sample_start'], target['canonical_sample_end'])
+            if not spans:
                 continue
             spans, recovered = recover_rebased_edge_acoustic(old_text, target['text'], spans,
                 self.span_acoustic_by_source.get(edit['segment_id'], []))
@@ -841,6 +915,9 @@ class LiveSession:
                 continue
             proposal = propose_revision(left_view, right_view, first, next_,
                                         speaker_policy=speaker_policy)
+            if proposal is None and self.strategy_version == 8:
+                proposal = propose_local_seam_revision(
+                    left_view, right_view, first, next_, speaker_policy=speaker_policy)
             if proposal:
                 break
         gate = speaker_gate(left_view, right_view, policy=speaker_policy)
@@ -866,6 +943,14 @@ class LiveSession:
                         pending['windows'][2], third, speaker_policy=speaker_policy)
         if proposal is None:
             return
+        if (self.strategy_version == 8 and proposal.get('local_seam') and
+                not right.get('speaker_spans')):
+            # Publish the original right-side token evidence before the local
+            # text edit changes its byte offsets. Other revisions keep the
+            # established scheduling order and attribution budget.
+            self._schedule_span_review(
+                [right], right['canonical_sample_start'],
+                right['canonical_sample_end'], force_direct=True)
         edits = []
         for item in proposal['edits']:
             target = self.recent_segments[item['segment_id']]
@@ -877,7 +962,8 @@ class LiveSession:
                               'text': item['text']})
         if not edits:
             return
-        policy_id = ('bounded_right_context_speaker_v2' if self.strategy_version in (5, 6, 7, 8) else
+        policy_id = ('bounded_right_context_local_v1' if proposal.get('local_seam') else
+                     'bounded_right_context_speaker_v2' if self.strategy_version in (5, 6, 7, 8) else
                      'bounded_right_context_v1')
         payload = {'schema_version': 'live.text_revision.v1', 'edits': edits,
                    'evidence_kind': 'overlap_audio_agreement', 'policy_id': policy_id}
@@ -1018,14 +1104,22 @@ class LiveSession:
         self._schedule_span_review(segments, start, end, asr_tokens)
         if self.strategy_version == 8:
             for part in segments:
-                if (part.get('speaker_spans') and
-                        part['speaker_spans'][-1]['speaker_status'] == 'unknown' and
-                        part['speaker_spans'][-1]['canonical_sample_end'] >=
-                        part['canonical_sample_end'] - 800 * 16):
+                spans = part.get('speaker_spans') or []
+                unknown = [span for span in spans if span['speaker_status'] == 'unknown']
+                revised = part.get('text') != part.get('raw_asr_text')
+                tail_unknown = (spans and spans[-1]['speaker_status'] == 'unknown' and
+                                spans[-1]['canonical_sample_end'] >=
+                                part['canonical_sample_end'] - 800 * 16)
+                if unknown and (revised or tail_unknown):
                     self.pending_tail_refresh.append({
                         'ids': [part['segment_id']],
                         'start': part['canonical_sample_start'],
-                        'end': part['canonical_sample_end']})
+                        'end': part['canonical_sample_end'],
+                        'ready_sample': (min(span['canonical_sample_end'] for span in unknown)
+                                         + 120 * 16 if revised else part['canonical_sample_end'])})
+                    if revised:
+                        self.span_metrics['revised_refresh_enqueued'] += 1
+                        self._refresh_revised_source_spans(part)
             while len(self.pending_tail_refresh) > 2:
                 self.pending_tail_refresh.popleft()
         self.previous_span_segments = segments

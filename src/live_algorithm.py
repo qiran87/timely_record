@@ -92,7 +92,8 @@ class LiveST1Config(LiveB6Config):
 class LiveST2Config(LiveST1Config):
     """Opt-in word-time attribution from ASR timestamps or bounded fallback."""
 
-    word_alignment_policy: str = "bounded_acoustic_word_v4_mixed_direct_bridge"
+    context_review_policy: str = "bounded_right_context_local_v1"
+    word_alignment_policy: str = "bounded_acoustic_word_v5_onset_edge_rebase"
     max_alignment_candidates_per_minute: int = 2
     max_direct_alignment_events_per_minute: int = 12
     allow_cold_aligner_fallback: bool = False

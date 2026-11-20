@@ -5,6 +5,7 @@ complete acoustic activity over that time; ambiguous tokens remain unknown.
 """
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 from hashlib import sha256
 import unicodedata
 
@@ -97,6 +98,60 @@ def _bridged_speaker(start: int, end: int, runs: list[dict], *,
     return None
 
 
+def _onset_speaker(start: int, runs: list[dict], turn_boundaries: tuple[int, ...],
+                   *, probe_ms: int = 120, boundary_margin_ms: int = 80) -> str | None:
+    """Use a character onset only inside a sustained, unambiguous acoustic run.
+
+    SenseVoice's next onset is an upper bound, not the first character's true
+    end. A long bound can cross a speaker turn; a very short bound can be too
+    small for the ordinary coverage gate. The onset is useful only when its
+    next 120 ms and surrounding run independently support one speaker.
+    """
+    probe_end = start + probe_ms * 16
+    if any(abs(start - boundary) < boundary_margin_ms * 16 for boundary in turn_boundaries):
+        return None
+    covering = [run for run in runs if run['sample_start'] <= start + 40*16 and
+                run['sample_end'] >= probe_end and
+                run['speaker_status'] == 'assigned' and
+                len(run['speaker_ids']) == 1 and run.get('evidence_complete') and
+                run['sample_end'] - run['sample_start'] >= 160 * 16]
+    if len(covering) != 1:
+        return None
+    if any((run['speaker_status'] != 'assigned' or
+            run.get('speaker_ids') != covering[0]['speaker_ids']) and
+           max(covering[0]['sample_start'], run['sample_start']) <
+           min(probe_end, run['sample_end'])
+           for run in runs):
+        return None
+    return covering[0]['speaker_ids'][0]
+
+
+def _coalesce_acoustic_runs(runs: list[dict]) -> list[dict]:
+    """Unify adjacent frame runs before using their sustained support."""
+    merged = []
+    for run in sorted(runs, key=lambda item: (item['sample_start'], item['sample_end'])):
+        if (merged and run['sample_start'] <= merged[-1]['sample_end'] and
+                all(run.get(key) == merged[-1].get(key) for key in
+                    ('speaker_status', 'speaker_ids', 'evidence_complete'))):
+            merged[-1]['sample_end'] = max(merged[-1]['sample_end'], run['sample_end'])
+        else:
+            merged.append(dict(run))
+    return merged
+
+
+def _acoustic_turn_edges(runs: list[dict]) -> tuple[int, ...]:
+    """Find short speaker changes even when an overlap hid the tracker event."""
+    assigned = [run for run in runs
+                if run['speaker_status'] == 'assigned' and
+                len(run['speaker_ids']) == 1 and run.get('evidence_complete')]
+    edges = []
+    for left, right in zip(assigned, assigned[1:]):
+        if (left['speaker_ids'] != right['speaker_ids'] and
+                0 <= right['sample_start'] - left['sample_end'] <= 250*16):
+            edges.extend((left['sample_end'], right['sample_start']))
+    return tuple(edges)
+
+
 def attribute_words(text: str, tokens: list[dict], runs: list[dict],
                     *, coverage_threshold: float = .80,
                     minimum_ms: int = 80, merge: bool = True,
@@ -135,8 +190,10 @@ def attribute_words(text: str, tokens: list[dict], runs: list[dict],
             index += 1
         tokens = grouped_tokens
     mapped = align_text_bytes(text, tokens)
+    onset_runs = _coalesce_acoustic_runs(runs) if group_short_asr_tokens else runs
+    onset_turn_edges = tuple(turn_boundaries) + _acoustic_turn_edges(onset_runs)
     result = []
-    for token in mapped:
+    for token, raw_token in zip(mapped, tokens):
         start, end = token['canonical_sample_start'], token['canonical_sample_end']
         duration = end - start
         covered = {}
@@ -169,6 +226,17 @@ def attribute_words(text: str, tokens: list[dict], runs: list[dict],
                                    abs(boundary - end) <= boundary_guard_ms * 16
                                    for boundary in turn_boundaries):
                 status, ids, bridged = 'assigned', [speaker], True
+        lexical = ''.join(char for char in raw_token['text'] if _substantive(char))
+        if (status == 'unknown' and group_short_asr_tokens and len(lexical) == 1 and
+                token['char_byte_end'] not in source_byte_boundaries and
+                token['char_byte_start'] not in source_byte_boundaries and
+                any(start - 300*16 <= boundary <= end + 300*16
+                    for boundary in onset_turn_edges) and
+                (duration < minimum_ms * 16 or
+                 any(start < boundary < end for boundary in onset_turn_edges))):
+            speaker = _onset_speaker(start, onset_runs, turn_boundaries)
+            if speaker:
+                status, ids = 'assigned', [speaker]
         if (status == 'assigned' and boundary_guard_ms > 0 and any(
                 boundary-boundary_guard_ms*16 <= end <= boundary
                 for boundary in turn_boundaries)):
@@ -274,6 +342,119 @@ def rebase_edge_spans(old_text: str, new_text: str, old_spans: list[dict],
                  'char_byte_end': span['char_byte_end'] - offset}
                 for span in old_spans if span['char_byte_end'] > offset]
     return None
+
+
+def rebase_edge_spans_with_tokens(old_text: str, new_text: str,
+                                  old_spans: list[dict], tokens: list[dict],
+                                  sample_start: int, sample_end: int,
+                                  *, compact: bool = True) -> list[dict] | None:
+    """Keep timed unchanged words through small text changes at source edges.
+
+    An aggregated speaker span may cover many words. Replacing its final word
+    must not erase all earlier, independently timed words. Only matching text
+    between edge edits is carried; edited bytes stay unknown. Middle edits,
+    repeated/ambiguous alignment, and missing token times abstain.
+    """
+    if not old_text or not new_text or not old_spans or not tokens:
+        return None
+    opcodes = SequenceMatcher(None, old_text, new_text, autojunk=False).get_opcodes()
+    equal = [index for index, (tag, *_rest) in enumerate(opcodes) if tag == 'equal']
+    if not equal:
+        return None
+    longest = max(opcodes[index][2] - opcodes[index][1] for index in equal)
+    cores = [index for index in equal
+             if opcodes[index][2] - opcodes[index][1] == longest]
+    if longest < 3 or len(cores) != 1:
+        return None
+    core = opcodes[cores[0]]
+    if (core[1] > 3 or core[3] > 3 or
+            len(old_text) - core[2] > 3 or len(new_text) - core[4] > 3):
+        return None
+    try:
+        mapped = align_text_bytes(old_text, tokens)
+    except ValueError:
+        return None
+    old_offsets, new_offsets = [0], [0]
+    for character in old_text:
+        old_offsets.append(old_offsets[-1] + len(character.encode()))
+    for character in new_text:
+        new_offsets.append(new_offsets[-1] + len(character.encode()))
+    carried = []
+    for index in cores:
+        _, old_a, old_b, new_a, new_b = opcodes[index]
+        old_left, old_right = old_offsets[old_a], old_offsets[old_b]
+        shift = new_offsets[new_a] - old_left
+        for token in mapped:
+            a, b = token['char_byte_start'], token['char_byte_end']
+            if not old_left <= a < b <= old_right:
+                continue
+            owners = [span for span in old_spans
+                      if span['char_byte_start'] <= a and b <= span['char_byte_end']]
+            if len(owners) != 1:
+                continue
+            owner = owners[0]
+            carried.append({**owner, 'char_byte_start': a + shift,
+                            'char_byte_end': b + shift,
+                            'canonical_sample_start': token['canonical_sample_start'],
+                            'canonical_sample_end': token['canonical_sample_end']})
+    carried.sort(key=lambda span: span['char_byte_start'])
+    if not carried:
+        return None
+    result, cursor, clock = [], 0, sample_start
+    for index, span in enumerate(carried):
+        if span['char_byte_start'] < cursor or span['canonical_sample_start'] < clock:
+            return None
+        if span['char_byte_start'] > cursor:
+            result.append({'char_byte_start': cursor,
+                           'char_byte_end': span['char_byte_start'],
+                           'canonical_sample_start': clock,
+                           'canonical_sample_end': span['canonical_sample_start'],
+                           'speaker_status': 'unknown', 'speaker_ids': [],
+                           'time_evidence': 'abstained'})
+        result.append(span)
+        cursor, clock = span['char_byte_end'], span['canonical_sample_end']
+    final_byte = new_offsets[-1]
+    if cursor < final_byte:
+        result.append({'char_byte_start': cursor, 'char_byte_end': final_byte,
+                       'canonical_sample_start': clock, 'canonical_sample_end': sample_end,
+                       'speaker_status': 'unknown', 'speaker_ids': [],
+                       'time_evidence': 'abstained'})
+    if not compact:
+        return result if result and len(result) <= 256 else None
+    compact = []
+    for span in result:
+        if (compact and compact[-1]['char_byte_end'] == span['char_byte_start'] and
+                compact[-1]['canonical_sample_end'] <= span['canonical_sample_start'] and
+                all(compact[-1][key] == span[key] for key in
+                    ('speaker_status', 'speaker_ids', 'time_evidence'))):
+            compact[-1]['char_byte_end'] = span['char_byte_end']
+            compact[-1]['canonical_sample_end'] = span['canonical_sample_end']
+        else:
+            compact.append(span.copy())
+    return compact if compact and len(compact) <= 256 else None
+
+
+def refine_unknown_spans(old: list[dict], proposed: list[dict]) -> list[dict] | None:
+    """Promote only fully covered unknown byte ranges; retain every known owner."""
+    revised, promoted = [], False
+    for current in old:
+        if current['speaker_status'] != 'unknown':
+            revised.append(current.copy())
+            continue
+        pieces = [part for part in proposed
+                  if current['char_byte_start'] <= part['char_byte_start'] and
+                  part['char_byte_end'] <= current['char_byte_end']]
+        if (not pieces or pieces[0]['char_byte_start'] != current['char_byte_start'] or
+                pieces[-1]['char_byte_end'] != current['char_byte_end'] or
+                any(a['char_byte_end'] != b['char_byte_start'] for a, b in zip(pieces, pieces[1:])) or
+                pieces[0]['canonical_sample_start'] < current['canonical_sample_start'] or
+                pieces[-1]['canonical_sample_end'] > current['canonical_sample_end'] or
+                not any(part['speaker_status'] != 'unknown' for part in pieces)):
+            revised.append(current.copy())
+            continue
+        revised.extend(part.copy() for part in pieces)
+        promoted = True
+    return revised if promoted and is_monotonic_speaker_refinement(old, revised) else None
 
 
 def recover_rebased_edge_acoustic(old_text: str, new_text: str, spans: list[dict],

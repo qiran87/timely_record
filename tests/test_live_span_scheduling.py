@@ -285,6 +285,28 @@ class SpanSchedulingTests(unittest.TestCase):
         self.assertEqual(calls[0][1], {'force_direct': True, 'refine_only': True})
         self.assertFalse(session.pending_tail_refresh)
 
+    def test_revised_tail_keeps_bounded_future_acoustic_retry(self):
+        left = source('left', 0, 16000, '甲')
+        right = source('right', 16000, 32000, '乙')
+        right.update(raw_asr_text='乙', text='丙乙',
+                     speaker_spans=[{'speaker_status': 'unknown'}])
+        session = session_for(left, right, 16000)
+        session.pending_tail_refresh = deque([{'ids': ['right'], 'start': 16000,
+                                               'end': 32000, 'ready_sample': 20000}])
+        session.clock = SimpleNamespace(next_canonical=34000)
+        calls = []
+        session._refresh_revised_source_spans = lambda part: calls.append(part['text']) or True
+        session._refresh_recent_tails([(139, ())])
+        self.assertEqual(calls, ['丙乙'])
+        self.assertEqual(len(session.pending_tail_refresh), 1)
+        session._refresh_recent_tails([(140, ())])
+        self.assertEqual(calls, ['丙乙'])
+        session._refresh_recent_tails([(180, ())])
+        self.assertEqual(calls, ['丙乙', '丙乙'])
+        session.clock.next_canonical = 64001
+        session._refresh_recent_tails([(200, ())])
+        self.assertFalse(session.pending_tail_refresh)
+
 
 if __name__ == '__main__':
     unittest.main()

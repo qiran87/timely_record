@@ -6,6 +6,7 @@ from hashlib import sha256
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from live_word_attribution import (align_text_bytes, attribute_words,
     split_source_spans, validate_span_edit, rebase_edge_spans,
+    rebase_edge_spans_with_tokens, refine_unknown_spans,
     recover_rebased_edge_acoustic, is_monotonic_speaker_refinement)
 
 
@@ -66,6 +67,68 @@ class AttributionTests(unittest.TestCase):
         separate = attribute_words('甲乙', tokens, runs, group_short_asr_tokens=True,
                                    source_byte_boundaries=(3,), merge=False)
         self.assertEqual([s['speaker_status'] for s in separate], ['unknown', 'assigned'])
+
+    def test_character_onsets_resolve_turn_without_moving_text(self):
+        # Next-onset bounds can straddle an independently confirmed turn.
+        tokens = [{'text': '甲', 'sample_start': 0, 'sample_end': 360*16},
+                  {'text': '乙', 'sample_start': 360*16, 'sample_end': 420*16},
+                  {'text': '丙', 'sample_start': 420*16, 'sample_end': 820*16}]
+        runs = [{'sample_start': 0, 'sample_end': 220*16,
+                 'speaker_status': 'assigned', 'speaker_ids': ['speaker_1'],
+                 'evidence_complete': True},
+                {'sample_start': 220*16, 'sample_end': 820*16,
+                 'speaker_status': 'assigned', 'speaker_ids': ['speaker_2'],
+                 'evidence_complete': True}]
+        spans = attribute_words('甲乙丙', tokens, runs, merge=False,
+                                turn_boundaries=(220*16,),
+                                group_short_asr_tokens=True)
+        self.assertEqual([s['speaker_ids'] for s in spans],
+                         [['speaker_1'], ['speaker_2'], ['speaker_2']])
+        self.assertEqual([s['time_evidence'] for s in spans[:2]],
+                         ['aligned_acoustic', 'aligned_acoustic'])
+        without_turn = attribute_words('甲乙丙', tokens, runs, merge=False,
+                                       group_short_asr_tokens=True)
+        self.assertEqual([s['speaker_ids'] for s in without_turn[:2]],
+                         [['speaker_1'], ['speaker_2']])
+        overlap_runs = [dict(runs[0]),
+                        {'sample_start': 220*16, 'sample_end': 370*16,
+                         'speaker_status': 'overlap', 'speaker_ids': [],
+                         'evidence_complete': True},
+                        {**runs[1], 'sample_start': 370*16}]
+        through_overlap = attribute_words('甲乙丙', tokens, overlap_runs,
+                                          merge=False, group_short_asr_tokens=True)
+        self.assertEqual([s['speaker_ids'] for s in through_overlap[:2]],
+                         [['speaker_1'], ['speaker_2']])
+        fragmented = [
+            {**overlap_runs[0], 'sample_start': a*16, 'sample_end': b*16}
+            for a, b in ((0, 80), (80, 160), (160, 220))
+        ] + [overlap_runs[1]] + [
+            {**overlap_runs[2], 'sample_start': a*16, 'sample_end': b*16}
+            for a, b in ((370, 450), (450, 530), (530, 820))
+        ]
+        fragmented_result = attribute_words('甲乙丙', tokens, fragmented,
+                                             merge=False, group_short_asr_tokens=True)
+        self.assertEqual([s['speaker_ids'] for s in fragmented_result[:2]],
+                         [['speaker_1'], ['speaker_2']])
+        # A long unobserved interval is not a speaker transition oracle.
+        distant = [dict(overlap_runs[0]),
+                   {**overlap_runs[2], 'sample_start': 600*16}]
+        abstained = attribute_words('甲乙丙', tokens, distant, merge=False,
+                                    group_short_asr_tokens=True)
+        self.assertEqual([s['speaker_status'] for s in abstained[:2]],
+                         ['unknown', 'unknown'])
+        # A turn inside the onset probe, or overlapping speech, must abstain.
+        changed = [dict(run) for run in runs]
+        changed[0]['sample_end'] = 60*16
+        changed[1]['sample_start'] = 60*16
+        changed[1]['sample_end'] = 250*16
+        changed.append({'sample_start': 250*16, 'sample_end': 820*16,
+                        'speaker_status': 'unknown', 'speaker_ids': [],
+                        'evidence_complete': False})
+        unsafe = attribute_words('甲乙丙', tokens, changed, merge=False,
+                                 turn_boundaries=(60*16,),
+                                 group_short_asr_tokens=True)
+        self.assertEqual(unsafe[0]['speaker_status'], 'unknown')
 
     def test_short_unknown_gap_with_same_speaker_flanks_can_keep_supported_token(self):
         runs = [
@@ -136,6 +199,44 @@ class AttributionTests(unittest.TestCase):
             'base_text_sha256': sha256(segment['text'].encode()).hexdigest(),
             'spans': inserted})
         self.assertIsNone(rebase_edge_spans('甲乙', '甲丙乙', original, 0, 16000))
+
+    def test_timed_edge_rebase_keeps_early_words_after_suffix_replacement(self):
+        old, new = '甲乙丙丁。', '甲乙丙己'
+        tokens = [{'text': char, 'sample_start': i*1600,
+                   'sample_end': (i+1)*1600} for i, char in enumerate('甲乙丙丁')]
+        span = {'char_byte_start': 0, 'char_byte_end': len(old.encode()),
+                'canonical_sample_start': 0, 'canonical_sample_end': 6400,
+                'speaker_status': 'assigned', 'speaker_ids': ['speaker_1'],
+                'time_evidence': 'aligned_acoustic'}
+        rebased = rebase_edge_spans_with_tokens(old, new, [span], tokens, 0, 6400)
+        self.assertIsNotNone(rebased)
+        self.assertEqual([part['speaker_status'] for part in rebased],
+                         ['assigned', 'unknown'])
+        self.assertEqual(rebased[-1]['char_byte_start'], len('甲乙丙'.encode()))
+        fine = rebase_edge_spans_with_tokens(old, new, [span], tokens, 0, 6400,
+                                             compact=False)
+        self.assertEqual([part['char_byte_end'] for part in fine], [3, 6, 9, 12])
+        self.assertIsNone(rebase_edge_spans_with_tokens(
+            old, '甲乙戊丁。', [span], tokens, 0, 6400))
+
+    def test_only_unknown_bytes_promote_after_late_acoustic_refresh(self):
+        def part(a, b, status, speaker, start, end):
+            return {'char_byte_start': a, 'char_byte_end': b,
+                    'canonical_sample_start': start, 'canonical_sample_end': end,
+                    'speaker_status': status,
+                    'speaker_ids': [speaker] if speaker else [],
+                    'time_evidence': 'aligned_acoustic' if speaker else 'abstained'}
+        old = [part(0, 3, 'assigned', 'speaker_1', 0, 1600),
+               part(3, 9, 'unknown', None, 1600, 4800)]
+        new = [part(0, 3, 'unknown', None, 0, 1600),
+               part(3, 6, 'assigned', 'speaker_1', 1600, 3200),
+               part(6, 9, 'assigned', 'speaker_2', 3200, 4800)]
+        refined = refine_unknown_spans(old, new)
+        self.assertEqual([span['speaker_ids'] for span in refined],
+                         [['speaker_1'], ['speaker_1'], ['speaker_2']])
+        self.assertIsNone(refine_unknown_spans(old, [new[0],
+            part(3, 6, 'unknown', None, 1600, 3200),
+            part(6, 9, 'unknown', None, 3200, 4800)]))
 
     def test_late_short_edge_insertion_requires_its_own_acoustic_evidence(self):
         old = '甲乙。'

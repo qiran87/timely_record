@@ -1,7 +1,8 @@
 """Contract tests for bounded acoustic agreement at a hard cut."""
 import unittest
 
-from src.live_context_review import apply_revision, propose_revision, speaker_gate
+from src.live_context_review import (apply_revision, propose_revision,
+                                     propose_local_seam_revision, speaker_gate)
 from src.live_context_probe import project
 
 
@@ -81,6 +82,21 @@ class ContextReviewTests(unittest.TestCase):
         self.assertEqual(m2['accepted_count'], 1)
         self.assertEqual(one['segments'][1]['text'], right['text'])
         self.assertEqual(two['segments'][1]['text'], '新的方案了后面的事情。')
+
+    def test_local_audio_island_survives_unrelated_later_disagreement(self):
+        left, right = pair()
+        left['text'], right['text'] = '我们讨论方案要点。', '然后安排甲组执行。'
+        first = '我们讨论方案细要点然后另作安排'
+        second = '我们讨论方案细要点然后安排乙组执行'
+        proposal = propose_local_seam_revision(left, right, first, second)
+        self.assertIsNotNone(proposal)
+        revised = apply_revision([left, right], proposal)
+        self.assertEqual(''.join(s['text'] for s in revised),
+                         '我们讨论方案细要点然后安排甲组执行。')
+        self.assertIsNone(propose_local_seam_revision(
+            left, right, first, '我们讨论方案别的要点然后安排乙组执行'))
+        right['speaker_ids'] = ['speaker_2']
+        self.assertIsNone(propose_local_seam_revision(left, right, first, second))
 
 
 if __name__ == '__main__':
