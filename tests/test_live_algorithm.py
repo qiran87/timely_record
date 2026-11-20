@@ -3,8 +3,10 @@ import unittest
 
 import numpy as np
 
-from src.live_algorithm import (AlgorithmConfig, CanonicalFrameClock, LiveOverloaded, PcmWindow,
-                                bounded_quiet_cut, cleanup_candidates, confirmed_group, readable_projection,
+from src.live_algorithm import (AlgorithmConfig, CanonicalFrameClock, LiveB5Config, LiveB6Config,
+                                LiveOverloaded, PcmWindow, bounded_quiet_cut,
+                                cleanup_candidates, confirmed_early_speaker_turn,
+                                confirmed_group, readable_projection,
                                 relation_candidate, speaker_evidence,
                                 vad_absolute_range, verified_split_group)
 
@@ -12,6 +14,30 @@ from src.live_algorithm import (AlgorithmConfig, CanonicalFrameClock, LiveOverlo
 class LiveAlgorithmTest(unittest.TestCase):
     def setUp(self):
         self.cfg = AlgorithmConfig()
+
+    def test_confirmed_successor_can_reveal_early_turn_without_guessing_from_text(self):
+        cfg = LiveB6Config()
+        # The old channel has stopped; the new one dominates at a probability
+        # below speaker_on, then becomes independently confirmed at the split.
+        frames = ([(i, (.04, .04, .91)) for i in range(150)] +
+                  [(i, (.40, .04, .03)) for i in range(150, 270)] +
+                  [(i, (.85, .04, .02)) for i in range(270, 300)])
+        self.assertEqual(confirmed_early_speaker_turn(
+            frames, .01, 0, 270 * 160, 300 * 160,
+            'speaker_3', 'speaker_1', cfg), 150 * 160)
+        self.assertNotEqual(LiveB5Config().digest(), cfg.digest())
+
+    def test_early_turn_abstains_on_short_burst_or_overlap(self):
+        cfg = LiveB6Config()
+        base = [(i, (.03, .03, .88)) for i in range(245)]
+        short = base + [(i, (.42, .03, .02)) for i in range(245, 270)]
+        self.assertIsNone(confirmed_early_speaker_turn(
+            short, .01, 0, 270 * 160, 300 * 160,
+            'speaker_3', 'speaker_1', cfg))
+        overlap = base + [(i, (.62, .03, .64)) for i in range(245, 270)]
+        self.assertIsNone(confirmed_early_speaker_turn(
+            overlap, .01, 0, 270 * 160, 300 * 160,
+            'speaker_3', 'speaker_1', cfg))
 
     def test_bounded_quiet_cut_keeps_a_contiguous_short_tail(self):
         pcm = np.ones(12 * 16000, dtype=np.float32) * .2
@@ -102,6 +128,10 @@ class LiveAlgorithmTest(unittest.TestCase):
         self.assertEqual([item["kind"] for item in hints], ["filler", "possible_repetition"])
         self.assertTrue(all(not item["applied"] for item in hints))
         self.assertEqual(readable_projection(segment)["cleaned_text"], segment["raw_asr_text"])
+        alternate = {"segment_id": "s2", "raw_asr_text": "安排安排，继续讨论。"}
+        self.assertEqual([item["kind"] for item in cleanup_candidates(alternate)],
+                         ["possible_repetition"])
+        self.assertEqual(readable_projection(alternate)["cleaned_text"], alternate["raw_asr_text"])
 
     def test_real_repetition_and_rejection_never_cleaned_or_inferred(self):
         cases = ["就是就是，下周交", "三万，不，四万", "不是，先用旧版", "对，联调"]

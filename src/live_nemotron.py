@@ -29,9 +29,12 @@ def _function(lib, name, result, *arguments):
 class LiveNemotron:
     """One stream, used serially by its owning thread. Never persists probabilities."""
 
-    def __init__(self, library: Path, model: Path, scratch_limit: int = 16 * 1024 * 1024):
+    def __init__(self, library: Path, model: Path, scratch_limit: int = 16 * 1024 * 1024,
+                 right_context_frames: int | None = None):
         if not library.is_file() or not model.is_file():
             raise DiarizationError("NeMo library or model is missing")
+        if right_context_frames is not None and right_context_frames not in (1, 2, 4, 8):
+            raise DiarizationError("Unsupported right-context geometry")
         self.lib = c.CDLL(str(library))
         self.last_error = _function(self.lib, "nemo_speech_asr_last_error", c.c_char_p)
         self.create = _function(self.lib, "nemo_speech_diar_create", c.c_int, c.POINTER(_ModelConfig), c.POINTER(c.c_void_p))
@@ -55,7 +58,7 @@ class LiveNemotron:
         self.missing_frames = 0
         self._scratch = None
         cfg = _ModelConfig(c.sizeof(_ModelConfig), str(model).encode(), -1, b"v3-streaming",
-                           0, 0, -1, 0, 0, 0)
+                           0, right_context_frames or 0, -1, 0, 0, 0)
         try:
             self._check(self.create(c.byref(cfg), c.byref(self.model)))
             self._check(self.open(self.model, c.byref(self.stream)))

@@ -10,12 +10,26 @@ from pathlib import Path
 from src.live_journal import JournalWriter, canonical
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from live_finalize import build_live_readable_blocks
+from live_finalize import _visible_time_range, build_live_readable_blocks, render_live_documents
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class LiveFinalizeTests(unittest.TestCase):
+    def test_short_real_span_does_not_look_zero_length_in_transcript(self):
+        self.assertEqual(_visible_time_range(144680, 144720), '144.68–144.72')
+        self.assertEqual(_visible_time_range(120000, 125000), '120.0–125.0')
+
+    def test_uncertain_internal_turn_is_not_rendered_as_a_precise_speaker(self):
+        transcript = {'capture_sessions': [{'capture_index': 1, 'session_id': 's'}],
+            'segments': [{'id': 'a', 'session_id': 's', 'capture_index': 1,
+                'start_ms': 0, 'end_ms': 500, 'text': '先前的话后接新人的话',
+                'speaker_status': 'unknown', 'speaker_ids': [],
+                'flags': ['speaker_change_before_text_split']}]}
+        rendered = render_live_documents(transcript, [], {})['meeting_transcript.md']
+        self.assertIn('说话人切换 · 词语归属待核对', rendered)
+        self.assertNotIn('speaker_1', rendered)
+
     def test_readable_blocks_group_continuous_speaker_without_crossing_gap_or_capture(self):
         def segment(name, capture, start, end, text, status='assigned', speaker='speaker_1'):
             return {'id': name, 'session_id': f's{capture}', 'capture_index': capture,

@@ -10,6 +10,7 @@ import shutil
 import uuid
 
 from live_journal import canonical, read_prefix
+from live_word_attribution import validate_span_edit
 from readable_transcript import display_text
 
 DOCUMENTS = ("meeting_transcript.md", "meeting_readable_transcript.md", "meeting_minutes.md")
@@ -100,6 +101,93 @@ def build_live_readable_blocks(segments, frozen, *, max_gap_ms=1500,
     return blocks
 
 
+def replay_span_revisions(segments, frozen):
+    """Apply v3 span edits in journal order; never trust stale text offsets."""
+    session_end = {c['session_id']: max((entry['payload'].get('canonical_sample_end', 0)
+                   for entry in c['entries'] if entry['kind'] == 'stopped'), default=max(
+                   (s['canonical_sample_end'] for s in segments if s['session_id'] == c['session_id']), default=0))
+                   for c in frozen}
+    state = {(s['session_id'], s['id']): {
+        'segment_id': s['id'], 'text': s['raw_asr_text'], 'text_revision': 0,
+        'speaker_revision': s['speaker_revision'], 'speaker_span_revision': 0,
+        'canonical_sample_start': s['canonical_sample_start'],
+        'canonical_sample_end': s['canonical_sample_end'],
+        'session_sample_end': session_end[s['session_id']],
+        'speaker_spans': None, 'span_invalidated': False}
+        for s in segments}
+    for capture in frozen:
+        sid = capture['session_id']
+        for entry in capture['entries']:
+            kind, payload = entry['kind'], entry['payload']
+            if kind == 'text_revision':
+                for edit in payload['edits']:
+                    target = state.get((sid, edit.get('segment_id')))
+                    if target is None or edit.get('previous_revision') != target['text_revision'] or (
+                            edit.get('before_sha256') != sha256(target['text'].encode()).hexdigest()):
+                        raise LiveFinalizeError('JOURNAL_CORRUPT')
+                    target['text'], target['text_revision'] = edit['text'], edit['revision']
+                    if target['speaker_spans'] is not None:
+                        target['speaker_spans'] = None
+                        target['span_invalidated'] = True
+            elif kind == 'speaker_revision':
+                target = state.get((sid, payload.get('segment_id')))
+                if target is None or target['speaker_span_revision'] or target['speaker_spans'] is not None:
+                    raise LiveFinalizeError('JOURNAL_CORRUPT')
+                target['speaker_revision'] = payload['revision']
+            elif kind == 'speaker_span_revision':
+                edits = payload.get('edits')
+                if (capture['journal_version'] != 3 or
+                        payload.get('schema_version') != 'live.speaker_span_revision.v1' or
+                        not isinstance(edits, list) or not 1 <= len(edits) <= 2 or
+                        len({edit.get('segment_id') for edit in edits}) != len(edits)):
+                    raise LiveFinalizeError('JOURNAL_CORRUPT')
+                targets = [state.get((sid, edit.get('segment_id'))) for edit in edits]
+                if any(target is None for target in targets):
+                    raise LiveFinalizeError('JOURNAL_CORRUPT')
+                try:
+                    for target, edit in zip(targets, edits):
+                        validate_span_edit(target, edit)
+                except ValueError as error:
+                    raise LiveFinalizeError('JOURNAL_CORRUPT') from error
+                for target, edit in zip(targets, edits):
+                    target['speaker_spans'] = edit['spans']
+                    target['speaker_span_revision'] = edit['revision']
+                    target['span_invalidated'] = False
+    for segment in segments:
+        target = state[(segment['session_id'], segment['id'])]
+        if segment['text'] != target['text'] or segment['text_revision'] != target['text_revision']:
+            raise LiveFinalizeError('JOURNAL_CORRUPT')
+        spans = target['speaker_spans']
+        if spans is None:
+            spans = [{'char_byte_start': 0,
+                      'char_byte_end': len(segment['text'].encode('utf-8')),
+                      'canonical_sample_start': segment['canonical_sample_start'],
+                      'canonical_sample_end': segment['canonical_sample_end'],
+                      'speaker_status': 'unknown' if target['span_invalidated'] else segment['speaker_status'],
+                      'speaker_ids': [] if target['span_invalidated'] else segment['speaker_ids'],
+                      'time_evidence': 'invalidated_text_revision' if target['span_invalidated'] else 'segment_only'}]
+        segment['speaker_spans'] = spans
+        segment['speaker_span_revision'] = target['speaker_span_revision']
+
+
+def build_live_readable_blocks_v3(segments, frozen):
+    """One ordered reference per source span; text appears exactly once."""
+    blocks = []
+    for segment in segments:
+        encoded = segment['text'].encode('utf-8')
+        for index, span in enumerate(segment['speaker_spans']):
+            text = encoded[span['char_byte_start']:span['char_byte_end']].decode('utf-8')
+            blocks.append({'block_id': f'block_{len(blocks)+1:04d}',
+                           'source_refs': [{'session_id': segment['session_id'],
+                                            'segment_id': segment['id'], 'span_index': index}],
+                           'capture_index': segment['capture_index'],
+                           'start_ms': span['canonical_sample_start'] // 16,
+                           'end_ms': (span['canonical_sample_end'] + 15) // 16,
+                           'speaker_status': span['speaker_status'],
+                           'speaker_ids': span['speaker_ids'], 'text': text})
+    return blocks
+
+
 def freeze_input(request):
     root = Path(request['managed_data_root'])
     job_id = _uuid(request['job_id'])
@@ -118,13 +206,14 @@ def freeze_input(request):
             raise LiveFinalizeError('LIVE_SESSION_ORDER_INVALID')
         seen.add(session_id)
         version = spec.get('journal_version', 1)
-        if version not in (1, 2):
+        if version not in (1, 2, 3):
             raise LiveFinalizeError('LIVE_FINALIZE_REQUEST_INVALID')
         path = root / 'runs' / job_id / run_id / f'live_transcript.journal.v{version}.jsonl'
         if any(parent.is_symlink() for parent in (path, path.parent, path.parent.parent)):
             raise LiveFinalizeError('LIVE_PATH_INVALID')
         prefix = read_prefix(path)
-        if version == 1 and any(entry['kind'] == 'text_revision' for entry in prefix['entries']):
+        if ((version == 1 and any(entry['kind'] == 'text_revision' for entry in prefix['entries'])) or
+                version < 3 and any(entry['kind'] == 'speaker_span_revision' for entry in prefix['entries'])):
             raise LiveFinalizeError('JOURNAL_CORRUPT')
         if prefix['seq'] != spec.get('expected_journal_seq') or prefix['hash'] != spec.get('expected_journal_hash'):
             raise LiveFinalizeError('JOURNAL_WATERMARK_MISMATCH')
@@ -165,6 +254,8 @@ def _render_minutes(minutes):
 
 
 def _speaker_label(segment):
+    if 'speaker_change_before_text_split' in segment.get('flags', []):
+        return '说话人切换 · 词语归属待核对'
     if segment['speaker_status'] == 'assigned' and segment['speaker_ids']:
         return f"第 {segment['capture_index']} 段 · " + '、'.join(segment['speaker_ids'])
     if segment['speaker_status'] == 'overlap':
@@ -172,16 +263,37 @@ def _speaker_label(segment):
     return '说话人待核对'
 
 
+def _visible_time_range(start_ms: int, end_ms: int) -> str:
+    """Show finer precision only when tenths hide a real short word span."""
+    for places in (1, 2, 3):
+        start, end = f'{start_ms/1000:.{places}f}', f'{end_ms/1000:.{places}f}'
+        if start != end or places == 3:
+            return f'{start}–{end}'
+
+
 def render_live_documents(transcript, readable_blocks, minutes):
     segments = transcript['segments']
     captures = transcript['capture_sessions']
+    if transcript.get('schema_version') in ('2.1', '3.1'):
+        visible = []
+        for source in segments:
+            encoded = source['text'].encode('utf-8')
+            for span in source['speaker_spans']:
+                visible.append({**source,
+                    'start_ms': span['canonical_sample_start'] // 16,
+                    'end_ms': (span['canonical_sample_end'] + 15) // 16,
+                    'text': encoded[span['char_byte_start']:span['char_byte_end']].decode('utf-8'),
+                    'speaker_status': span['speaker_status'], 'speaker_ids': span['speaker_ids'],
+                    'flags': source['flags'] if span['time_evidence'] == 'segment_only' else []})
+    else:
+        visible = segments
     documents = {
         'meeting_transcript.md': '# 逐段转写\n\n' + ''.join(
             ("上一采集段与本段之间未采集音频。\n\n" if capture['capture_index'] > 1 else '') +
             f"## 采集段 {capture['capture_index']}\n\n" + ''.join(
-                f"- [{s['start_ms']/1000:.1f}–{s['end_ms']/1000:.1f} 秒] "
+                f"- [{_visible_time_range(s['start_ms'], s['end_ms'])} 秒] "
                 f"{_speaker_label(s)}：{s['text']}\n"
-                for s in segments if s['capture_index'] == capture['capture_index']) + '\n'
+                for s in visible if s['capture_index'] == capture['capture_index']) + '\n'
             for capture in captures),
         'meeting_readable_transcript.md': '# 连续发言稿\n\n' + ''.join(
             ("上一采集段与本段之间未采集音频。\n\n" if capture['capture_index'] > 1 else '') +
@@ -216,6 +328,7 @@ def execute(core, request_path: str, runtime: dict) -> int:
     if request.get('summary_lang') not in ('zh', 'en', 'bilingual'):
         raise LiveFinalizeError('LIVE_FINALIZE_REQUEST_INVALID')
     frozen, text_hash = freeze_input(request)
+    span_contract = any(capture['journal_version'] == 3 for capture in frozen)
     has_final = any(item['kind'] == 'final' and item['payload'].get('segments')
                     for capture in frozen for item in capture['entries'])
     has_gap = any(item['kind'] == 'gap' for capture in frozen for item in capture['entries'])
@@ -325,7 +438,25 @@ def execute(core, request_path: str, runtime: dict) -> int:
             segment['speaker_status'] = payload['speaker_status']
             legacy[index]['speaker_ids'] = payload['speaker_ids']
             legacy[index]['speaker_status'] = payload['speaker_status']
-    transcript = {'schema_version': '3.0' if archived else '2.0',
+    if span_contract:
+        replay_span_revisions(segments, frozen)
+        # The summary adapter still accepts one source segment at a time. A
+        # source containing different speaker spans has no truthful single
+        # owner, even if its original ASR final carried a segment-wide label.
+        for segment, summary_segment in zip(segments, legacy):
+            labels = {(span['speaker_status'], tuple(span['speaker_ids']))
+                      for span in segment['speaker_spans']}
+            if len(labels) == 1:
+                status, ids = next(iter(labels))
+                summary_segment['speaker_status'] = status
+                summary_segment['speaker_ids'] = list(ids)
+            else:
+                summary_segment['speaker_status'] = 'unknown'
+                summary_segment['speaker_ids'] = []
+                summary_segment['flags'] = [*summary_segment['flags'],
+                                            'speaker_mixed_span']
+    transcript = {'schema_version': ('3.1' if archived else '2.1') if span_contract else
+                  ('3.0' if archived else '2.0'),
                   'source_kind': 'live_microphone', 'input_sha256': None,
                   'text_input_hash': text_hash, 'capture_sessions': [
                       {key: value for key, value in capture.items() if key != 'entries'} for capture in frozen],
@@ -335,8 +466,10 @@ def execute(core, request_path: str, runtime: dict) -> int:
     else:
         transcript.update(audio_persisted=False, audio_available=False)
     _atomic_json(run / 'transcript.json', transcript)
-    readable_blocks = build_live_readable_blocks(segments, frozen)
-    _atomic_json(run / 'readable_blocks.v2.json', {'schema_version': 'readable_blocks.v2',
+    readable_version = 3 if span_contract else 2
+    readable_blocks = (build_live_readable_blocks_v3(segments, frozen) if span_contract else
+                       build_live_readable_blocks(segments, frozen))
+    _atomic_json(run / f'readable_blocks.v{readable_version}.json', {'schema_version': f'readable_blocks.v{readable_version}',
         'blocks': readable_blocks})
     if legacy:
         _atomic_json(run / 'summary_input.json', {'schema_version': '1.0', 'input_sha256': text_hash,
@@ -382,16 +515,19 @@ def execute(core, request_path: str, runtime: dict) -> int:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     hashes = {name: _digest(output / name) for name in DOCUMENTS}
-    status = 'completed_no_speech' if not segments else 'completed_with_warnings' if has_gap or any(
+    has_unknown_span = any(span['speaker_status'] != 'assigned' for segment in segments
+                           for span in segment.get('speaker_spans', [])) if span_contract else False
+    status = 'completed_no_speech' if not segments else 'completed_with_warnings' if has_gap or has_unknown_span or any(
         c['close_state'] == 'recovered_prefix' for c in frozen) or any(
         s['speaker_status'] != 'assigned' for s in segments) else 'completed'
-    manifest = {'schema_version': '4.0' if archived else '3.0',
+    manifest = {'schema_version': ('4.1' if archived else '3.1') if span_contract else
+                ('4.0' if archived else '3.0'),
         'source_kind': 'live_microphone', 'job_id': job_id,
         'run_id': final_id, 'command_id': request['command_id'], 'text_input_hash': text_hash,
         'status': status,
         'input_sha256': None, 'output_dir': str(output), 'output_hashes': hashes,
         'artifact_hashes': {name: _digest(run / name) for name in
-            ('transcript.json', 'minutes.json', 'readable_blocks.v2.json')},
+            ('transcript.json', 'minutes.json', f'readable_blocks.v{readable_version}.json')},
         'manifest_revision': 1, 'finished_at': datetime.now(timezone.utc).isoformat()}
     if archived:
         manifest.update(audio_policy='archived', audio_owner='timely_record_apps',

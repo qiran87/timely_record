@@ -13,9 +13,15 @@ from timely_record import DemoError, ff, normalize
 class AudioImportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = ROOT / "data/test/20240430_095504.m4a"
-        if not cls.source.is_file():
-            raise unittest.SkipTest("Local integration recording unavailable")
+        cls.fixture_dir = tempfile.TemporaryDirectory()
+        cls.source = Path(cls.fixture_dir.name) / "source.wav"
+        subprocess.run([str(ff("ffmpeg")), "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                        "-ar", "16000", "-ac", "1", "-y", str(cls.source)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture_dir.cleanup()
 
     def test_audio_containers_decode_and_keep_duration(self):
         formats = {

@@ -1153,7 +1153,8 @@ def cli():
     parser.add_argument("--finalize-live-task", nargs="?", const="__REQUEST_FILE__")
     parser.add_argument("--auto-review-live", action="store_true")
     parser.add_argument("--live-config-json", action="store_true")
-    parser.add_argument("--live-config-strategy", choices=("B2", "B3"), default="B2")
+    parser.add_argument("--live-config-strategy", choices=("B2", "B3", "B4", "B5", "B6", "ST1", "ST2"), default="B2")
+    parser.add_argument("--live-config-right-context-frames", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--runtime-manifest")
     parser.add_argument("--events-jsonl", action="store_true")
     parser.add_argument("--setup", action="store_true")
@@ -1187,13 +1188,41 @@ def cli():
             args.protocol_version, args.probe_input_json, args.json_preflight,
             args.request_file, args.events_jsonl, args.setup, args.resume)):
             raise DemoError("ARGUMENT_CONFLICT", "Live config query takes no other product arguments")
-        from live_algorithm import LiveB2Config, WholeSpanConfig
+        from dataclasses import replace
+        from live_algorithm import LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config, LiveST1Config, LiveST2Config, WholeSpanConfig
         selected = args.live_config_strategy
-        value = {"schema_version": "live.config.v3" if selected == "B3" else "live.config.v2",
+        if selected not in ('ST1', 'ST2') and args.live_config_right_context_frames != 1:
+            raise DemoError('ARGUMENT_CONFLICT', 'Right context frames require ST1 or ST2')
+        value = {"schema_version": "live.config.v8" if selected == "ST2" else
+                 "live.config.v7" if selected == "ST1" else
+                 "live.config.v6" if selected == "B6" else
+                 "live.config.v5" if selected == "B5" else
+                 "live.config.v4" if selected == "B4" else
+                 "live.config.v3" if selected == "B3" else "live.config.v2",
                  "asr_strategy_id": selected,
-                 "algorithm_config_sha256": (WholeSpanConfig() if selected == "B3" else LiveB2Config()).digest()}
-        if selected == "B2":
+                 "algorithm_config_sha256": (replace(LiveST2Config(), right_context_frames=args.live_config_right_context_frames)
+                                              if selected == 'ST2' else
+                                              replace(LiveST1Config(), right_context_frames=args.live_config_right_context_frames)
+                                              if selected == 'ST1' else
+                                              LiveB6Config() if selected == "B6" else
+                                              LiveB5Config() if selected == "B5" else
+                                              LiveB4Config() if selected == "B4" else
+                                              WholeSpanConfig() if selected == "B3" else
+                                              LiveB2Config()).digest()}
+        if selected in ("B2", "B4", "B5", "B6", "ST1", "ST2"):
             value.update(cut_policy="hard_8s_v1", hotword_policy="explicit_hotwords_v1")
+        if selected == "B4":
+            value["context_review_policy"] = "bounded_right_context_v1"
+        if selected in ("B5", "B6", "ST1", "ST2"):
+            value.update(context_review_policy="bounded_right_context_speaker_v2",
+                         speaker_gate_policy="uncertain_right_v1")
+        if selected in ("B6", "ST1", "ST2"):
+            value["speaker_tail_policy"] = "confirmed_successor_lookback_v1"
+        if selected in ('ST1', 'ST2'):
+            value.update(speaker_turn_policy='bounded_acoustic_turn_v1',
+                         right_context_frames=args.live_config_right_context_frames)
+        if selected == 'ST2':
+            value['word_alignment_policy'] = LiveST2Config().word_alignment_policy
         print(json.dumps(value, separators=(",", ":")))
         return 0
     if args.live_config_strategy != "B2":

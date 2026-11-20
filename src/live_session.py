@@ -8,6 +8,7 @@ from __future__ import annotations
 import audioop
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -19,17 +20,27 @@ import uuid
 
 import numpy as np
 
-from live_algorithm import (AlgorithmConfig, LiveB2Config, WholeSpanConfig, CanonicalFrameClock, LiveOverloaded,
-                                PcmWindow, bounded_quiet_cut, confirmed_group, speaker_evidence,
+from live_algorithm import (AlgorithmConfig, LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config,
+                                LiveST1Config, LiveST2Config,
+                                WholeSpanConfig, CanonicalFrameClock, LiveOverloaded,
+                                PcmWindow, bounded_quiet_cut, confirmed_early_speaker_turn,
+                                confirmed_group, speaker_evidence,
                                 vad_absolute_range, verified_split_group)
 from live_asr import ParaformerPreview, SenseVoiceFinal
 from live_asr_models import MODEL_FILES, OfflineFinalASR, LocalASRError, verify_candidate_assets
 from live_journal import JournalWriter
 from live_nearline import chosen_edits, intra_candidates, seam_candidate, seam_risk, strong_acoustic_choice, text_hash
+from live_context_review import propose_revision, speaker_gate
 from live_hotwords import ExactHotwords, HotwordConfigError
 from boundary_lexical import comparable
 from live_boundary_review import choose_with_context
 from live_nemotron import LiveNemotron
+from live_speaker_turn import SpeakerTurnTracker, TurnPolicy
+from live_aligner_client import LiveAlignerClient, LiveAlignerError
+from live_word_attribution import (align_text_bytes, attribute_words, split_source_spans,
+                                  validate_span_edit, rebase_edge_spans,
+                                  recover_rebased_edge_acoustic,
+                                  is_monotonic_speaker_refinement)
 
 MAGIC = b"TRL1"
 HEADER = struct.Struct("<4sBBHI")
@@ -139,19 +150,48 @@ class StatefulResampler:
 class LiveSession:
     def __init__(self, request: dict, runtime: dict):
         self.request = request
-        self.strategy_version = 3 if request.get('schema_version') == 'live.session.request.v3' else 2 if request.get('schema_version') == 'live.session.request.v2' else 1
-        # B3 is an opt-in request, but preserves the v2 event/journal schema.
-        self.contract_version = min(self.strategy_version, 2)
+        self.strategy_version = (8 if request.get('schema_version') == 'live.session.request.v8' else
+                                 7 if request.get('schema_version') == 'live.session.request.v7' else
+                                 6 if request.get('schema_version') == 'live.session.request.v6' else
+                                 5 if request.get('schema_version') == 'live.session.request.v5' else
+                                 4 if request.get('schema_version') == 'live.session.request.v4' else
+                                 3 if request.get('schema_version') == 'live.session.request.v3' else
+                                 2 if request.get('schema_version') == 'live.session.request.v2' else 1)
+        # B3-B6 are opt-in requests, but preserve the v2 event/journal schema.
+        self.contract_version = 3 if self.strategy_version == 8 else min(self.strategy_version, 2)
         self.session_id = request["session_id"]
         self.run = safe_run_path(Path(request["managed_data_root"]), request["job_id"], request["run_id"])
-        self.config = (WholeSpanConfig() if self.strategy_version == 3 else
+        self.config = (replace(LiveST2Config(), right_context_frames=request.get('right_context_frames', 1))
+                       if self.strategy_version == 8 else
+                       replace(LiveST1Config(), right_context_frames=request.get('right_context_frames', 1))
+                       if self.strategy_version == 7 else
+                       LiveB6Config() if self.strategy_version == 6 else
+                       LiveB5Config() if self.strategy_version == 5 else
+                       LiveB4Config() if self.strategy_version == 4 else
+                       WholeSpanConfig() if self.strategy_version == 3 else
                        LiveB2Config() if self.strategy_version == 2 else AlgorithmConfig())
         if (request.get("algorithm_config_sha256") != self.config.digest() or
-            request.get("asr_strategy_id") != ('B3' if self.strategy_version == 3 else 'B2' if self.strategy_version == 2 else 'B1')):
+            request.get("asr_strategy_id") != ('ST2' if self.strategy_version == 8 else
+                                               'ST1' if self.strategy_version == 7 else
+                                               'B6' if self.strategy_version == 6 else
+                                               'B5' if self.strategy_version == 5 else
+                                               'B4' if self.strategy_version == 4 else
+                                               'B3' if self.strategy_version == 3 else
+                                               'B2' if self.strategy_version == 2 else 'B1')):
             raise LiveSessionError("ENGINE_INCOMPATIBLE")
+        self.context_right_seconds = request.get('context_right_seconds', 0)
+        if self.strategy_version in (7, 8) and (type(self.config.right_context_frames) is not int or
+                                            self.config.right_context_frames not in (1, 2, 4, 8)):
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+        if ((self.strategy_version in (4, 5, 6, 7, 8) and
+             (type(self.context_right_seconds) is not int or self.context_right_seconds not in (1, 2, 3))) or
+            (self.strategy_version not in (4, 5, 6, 7, 8) and self.context_right_seconds != 0)):
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+        if self.strategy_version in (5, 6, 7, 8) and self.context_right_seconds != 2:
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
         if not 0 < request.get("remaining_capture_ms", 0) <= 3_600_000:
             raise LiveSessionError("LIVE_DURATION_LIMIT")
-        if self.strategy_version != 2 and request.get('hotword_corrections'):
+        if self.strategy_version not in (2, 4, 5, 6, 7, 8) and request.get('hotword_corrections'):
             raise LiveSessionError('LIVE_PROTOCOL_INVALID')
         try:
             self.hotwords = ExactHotwords(request.get('hotword_corrections', []))
@@ -190,7 +230,44 @@ class LiveSession:
             asr = model / "asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
             self.final_asr = SenseVoiceFinal(asr / "model.int8.onnx", asr / "tokens.txt", threads)
         self.preview = ParaformerPreview(preview_dir, threads)
-        self.nemo = LiveNemotron(nemo_library(runtime), model / "speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf")
+        self.nemo = LiveNemotron(nemo_library(runtime), model / "speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
+                                 right_context_frames=self.config.right_context_frames if self.strategy_version in (7, 8) else None)
+        self.turn_tracker = (SpeakerTurnTracker(self.nemo.frame_seconds,
+            TurnPolicy(speaker_on=self.config.speaker_on, speaker_off=self.config.speaker_off,
+                       margin=self.config.speaker_margin, candidate_min_ms=self.config.candidate_min_ms,
+                       confirm_min_ms=self.config.confirm_min_ms, max_retro_ms=self.config.max_retro_ms,
+                       max_pending_ms=self.config.max_pending_ms)) if self.strategy_version in (7, 8) else None)
+        self.turn_shadow = None
+        self.turn_shadow_pending = None
+        self.turn_recent_runs = deque()
+        self.turn_confirmed = deque()
+        self.span_client = None
+        self.span_worker_command = runtime.get('desktop_worker_command')
+        self.span_model_path = model / 'aligner-qwen3-0.6b'
+        self.span_executor = None
+        self.span_job = None
+        self.span_buckets = {}
+        self.direct_span_buckets = {}
+        self.span_reviewed_candidates = set()
+        self.previous_span_segments = []
+        self.timed_source_tokens = {}
+        self.timed_source_order = deque()
+        self.span_candidate_by_source = {}
+        self.span_text_by_source = {}
+        self.span_acoustic_by_source = {}
+        self.pending_tail_refresh = deque()
+        self.span_metrics = {'queued': 0, 'published': 0, 'alignment_failed': 0,
+                             'skipped_budget': 0, 'skipped_busy': 0,
+                             'skipped_stale_text': 0, 'skipped_unavailable': 0,
+                             'mixed_source_reviews': 0, 'direct_budget_skips': 0,
+                             'fallback_budget_skips': 0, 'cold_fallback_skipped': 0,
+                             'text_rebases': 0, 'edge_acoustic_relabels': 0,
+                             'tail_refreshes': 0,
+                             'model_load_ms': 0, 'alignment_ms': [],
+                             'focus_attempts': 0, 'focus_accepted': 0,
+                             'asr_timestamps_used': 0, 'fallback_alignment_used': 0}
+        if self.strategy_version == 8:
+            self.span_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-align')
         self.event_seq = 0
         self.journal = None
         self.clock = CanonicalFrameClock()
@@ -215,7 +292,7 @@ class LiveSession:
         self.review_pending = []
         self.review_future = None
         self.review_batch = []
-        self.review_enabled = (self.strategy_version == 2 or
+        self.review_enabled = (self.strategy_version in (2, 4, 5, 6, 7, 8) or
                                self.strategy_version == 3 and request.get('nearline_review') is True)
         self.review_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-nearline') if self.review_enabled else None
         self.review_cancel = Event()
@@ -225,9 +302,20 @@ class LiveSession:
                 not self.review_llama.is_file() or not self.review_model.is_file()):
             raise LiveSessionError("MODEL_NOT_READY")
         self.seam_buckets = {}
+        self.context_pending = None
+        self.context_buckets = {}
+        self.context_extra_buckets = {}
+        self.context_speaker_locked_unknown = set()
         self.review_metrics = {'seams_decoded': 0, 'reviewed_cut_ms': [],
                                'candidates': 0, 'model_calls': 0,
-                               'model_failures': 0, 'text_revisions': 0}
+                               'model_failures': 0, 'text_revisions': 0,
+                               'context_windows': 0, 'context_decode_ms': 0,
+                               'context_revisions': 0, 'context_skipped': 0,
+                               'context_uncertain_right_windows': 0,
+                               'context_uncertain_right_revisions': 0,
+                               'context_unknown_speaker_locks': 0}
+        if self.strategy_version in (6, 7, 8):
+            self.review_metrics['speaker_tail_guarded'] = 0
 
     def _emit(self, kind, **fields):
         self.event_seq += 1
@@ -239,12 +327,20 @@ class LiveSession:
             fields["asr_strategy_id"] = "B3"
             fields["final_asr_model_id"] = self.request["final_asr"]["model_id"]
             fields["final_asset_lock_sha256"] = self.final_asset_lock_sha256
+        elif self.strategy_version in (4, 5, 6, 7, 8):
+            fields["asr_strategy_id"] = ('ST2' if self.strategy_version == 8 else
+                                          'ST1' if self.strategy_version == 7 else f"B{self.strategy_version}")
+            fields["context_right_seconds"] = self.context_right_seconds
+            if self.strategy_version in (7, 8):
+                fields['right_context_frames'] = self.config.right_context_frames
         self._emit("ready", **fields)
 
     def start(self, value):
         if self.started or value != {"session_id": self.session_id} or self.run.exists():
             raise LiveSessionError("LIVE_PROTOCOL_INVALID")
         self.run.mkdir(parents=True, mode=0o700)
+        if getattr(self, 'turn_tracker', None):
+            self.turn_shadow = (self.run / 'speaker_turn_shadow.v1.jsonl').open('w', encoding='utf-8')
         self.journal = JournalWriter(self.run / f"live_transcript.journal.v{self.contract_version}.jsonl")
         started = {"session_id": self.session_id,
                    "capture_index": self.request["capture_index"]}
@@ -253,6 +349,12 @@ class LiveSession:
             started["final_asr_model_id"] = self.request["final_asr"]["model_id"]
             started["final_asset_lock_sha256"] = self.final_asset_lock_sha256
             started["nearline_review"] = self.review_enabled
+        elif self.strategy_version in (4, 5, 6, 7, 8):
+            started["asr_strategy_id"] = ('ST2' if self.strategy_version == 8 else
+                                           'ST1' if self.strategy_version == 7 else f"B{self.strategy_version}")
+            started["context_right_seconds"] = self.context_right_seconds
+            if self.strategy_version in (7, 8):
+                started['right_context_frames'] = self.config.right_context_frames
         item = self.journal.append("started", started)
         self.started = True
         self._emit("started", journal_seq=item["seq"], journal_hash=item["entry_hash"])
@@ -264,15 +366,55 @@ class LiveSession:
             self.evidence_gaps.append((round(old * self.nemo.frame_seconds * 16000),
                                        round((old + missing) * self.nemo.frame_seconds * 16000)))
         self.frames.extend(fresh)
+        if self.turn_tracker:
+            for index, probabilities in fresh:
+                runs, events = self.turn_tracker.update(index, probabilities)
+                for run in runs:
+                    self._write_shadow_run(run)
+                    self.turn_recent_runs.append(run)
+                for event in events:
+                    self.turn_shadow.write(json.dumps({'record_kind': 'transition', **event}, ensure_ascii=False) + '\n')
+                    if event['kind'] == 'confirmed':
+                        self.turn_confirmed.append(event)
+                    if self.strategy_version == 8:
+                        if event['kind'] == 'candidate':
+                            self._emit('speaker_turn_pending',
+                                sample_start=event['sample_start'])
+                        elif event['kind'] in ('confirmed', 'returned', 'expired', 'gap'):
+                            self._emit('speaker_turn_resolved',
+                                resolution=event['kind'],
+                                sample_start=event['sample_start'])
+            if missing:
+                self.turn_shadow.write(json.dumps({'kind': 'missing_frames', 'count': missing}) + '\n')
+            horizon = max(0, self.clock.next_canonical - 17*16000)
+            while self.turn_recent_runs and self.turn_recent_runs[0]['sample_end'] < horizon:
+                self.turn_recent_runs.popleft()
+            while self.turn_confirmed and self.turn_confirmed[0]['sample_end'] < horizon:
+                self.turn_confirmed.popleft()
+            self._refresh_recent_tails(fresh)
         if fresh and self.journal:
             self._revise_speakers()
         while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
             self.frames.popleft()
 
+    def _write_shadow_run(self, run):
+        pending = self.turn_shadow_pending
+        if (pending and pending['sample_end'] == run['sample_start'] and
+                all(pending[key] == run[key] for key in
+                    ('speaker_status', 'speaker_ids', 'evidence_complete', 'reason'))):
+            pending['sample_end'] = run['sample_end']
+            return
+        if pending:
+            self.turn_shadow.write(json.dumps({'kind': 'run', **pending}, ensure_ascii=False) + '\n')
+        self.turn_shadow_pending = run.copy()
+
     def _revise_speakers(self):
         current_end = self.clock.next_canonical
         retained = deque()
         for item in self.pending_speaker_revisions:
+            if (item['segment_id'] in self.context_speaker_locked_unknown or
+                    self.recent_segments.get(item['segment_id'], {}).get('speaker_spans')):
+                continue
             if current_end > item["end"] + 2 * 16000:
                 continue
             evidence = speaker_evidence(self.frames, self.nemo.frame_seconds,
@@ -289,6 +431,472 @@ class LiveSession:
                        journal_hash=saved["entry_hash"])
         self.pending_speaker_revisions = retained
 
+    def _refresh_recent_tails(self, fresh):
+        if self.strategy_version != 8 or not fresh or not self.pending_tail_refresh:
+            return
+        latest = (fresh[-1][0] + 1) * self.turn_tracker.frame_samples
+        pending = deque()
+        for item in self.pending_tail_refresh:
+            if latest < item['end']:
+                if self.clock.next_canonical <= item['end'] + 2 * 16000:
+                    pending.append(item)
+                continue
+            parts = [self.recent_segments.get(identifier) for identifier in item['ids']]
+            if self.span_job and self.clock.next_canonical <= item['end'] + 2 * 16000:
+                pending.append(item)
+            elif (not self.span_job and all(part is not None and part.get('speaker_spans')
+                        for part in parts)):
+                self._schedule_span_review(parts, item['start'], item['end'],
+                                           force_direct=True, refine_only=True)
+        self.pending_tail_refresh = pending
+
+    def _schedule_span_review(self, segments, start, end, asr_tokens=None,
+                              *, force_direct=False, refine_only=False):
+        """Copy at most eight seconds before PCM release; never block capture."""
+        if self.strategy_version != 8 or not segments:
+            return
+        candidates = ([{'sample_start': start, 'kind': 'tail_refresh'}] if force_direct else
+                      [event for event in self.turn_confirmed
+                       if start <= event['sample_start'] < end and
+                       event['sample_start'] not in self.span_reviewed_candidates])
+        selected = segments
+        if not force_direct and not candidates and self.previous_span_segments:
+            # A confirmed turn can arrive after the earlier ASR final. Review
+            # the adjacent source pair only when both unchanged texts and all
+            # original PCM still fit the same eight-second evidence budget.
+            left, right = self.previous_span_segments[-1], segments[0]
+            seam = left['canonical_sample_end']
+            if seam == right['canonical_sample_start']:
+                cross = [event for event in self.turn_confirmed
+                         if (abs(event['sample_start'] - seam) <= self.config.max_retro_ms * 16 and
+                             left['canonical_sample_start'] <= event['sample_start'] < right['canonical_sample_end'] and
+                             event['sample_start'] not in self.span_reviewed_candidates)]
+                if cross:
+                    candidates = cross
+                    selected = [left, right]
+                    start, end = left['canonical_sample_start'], right['canonical_sample_end']
+        mixed_source = False
+        if (not force_direct and not candidates and selected is segments and asr_tokens and
+                any(part['speaker_status'] in ('unknown', 'overlap') for part in segments)):
+            candidates = [{'sample_start': start, 'kind': 'mixed_source'}]
+            mixed_source = True
+        if not candidates:
+            return
+        if self.span_job is not None:
+            self.span_metrics['skipped_busy'] += len(candidates)
+            return
+        if len(selected) > 2:
+            self.span_metrics['skipped_unavailable'] += len(candidates)
+            return
+        copies = [dict(self.recent_segments[part['segment_id']]) for part in selected]
+        text = ''.join(part['text'] for part in copies)
+        if not text or len(text) > 1000:
+            self.span_metrics['skipped_unavailable'] += len(candidates)
+            return
+        runs = list(self.turn_recent_runs) + self.turn_tracker.snapshot()
+        direct_tokens = None
+        relative_tokens = asr_tokens is not None and selected is segments
+        candidate_tokens = (asr_tokens if relative_tokens else
+            [token for part in selected for token in self.timed_source_tokens.get(part['segment_id'], [])]
+            if all(part['segment_id'] in self.timed_source_tokens for part in selected) else None)
+        if candidate_tokens:
+            try:
+                direct_tokens = ([{**token, 'sample_start': token['sample_start'] + start,
+                                   'sample_end': token['sample_end'] + start} for token in candidate_tokens]
+                                 if relative_tokens else candidate_tokens)
+                align_text_bytes(text, direct_tokens)
+            except ValueError:
+                direct_tokens = None
+        if (mixed_source or force_direct) and direct_tokens is None:
+            self.span_metrics['skipped_unavailable'] += 1
+            return
+        if (direct_tokens is None and self.span_client is None and
+                not self.config.allow_cold_aligner_fallback):
+            self.span_metrics['cold_fallback_skipped'] += len(candidates)
+            return
+        if direct_tokens is None and (end-start > 8*16000 or start < self.pcm.start):
+            self.span_metrics['skipped_unavailable'] += len(candidates)
+            return
+        if direct_tokens is None and (not self.span_worker_command or
+                                      not self.span_model_path.is_dir()):
+            self.span_metrics['skipped_unavailable'] += len(candidates)
+            return
+        bucket = start // (60*16000)
+        counters = self.direct_span_buckets if direct_tokens is not None else self.span_buckets
+        limit = (self.config.max_direct_alignment_events_per_minute if direct_tokens is not None
+                 else self.config.max_alignment_candidates_per_minute)
+        if not force_direct and counters.get(bucket, 0) >= limit:
+            self.span_metrics['skipped_budget'] += len(candidates)
+            self.span_metrics['direct_budget_skips' if direct_tokens is not None else
+                              'fallback_budget_skips'] += len(candidates)
+            return
+        if not force_direct:
+            counters[bucket] = counters.get(bucket, 0) + 1
+            self.span_reviewed_candidates.update(event['sample_start'] for event in candidates)
+        else:
+            self.span_metrics['tail_refreshes'] += 1
+        if mixed_source:
+            self.span_metrics['mixed_source_reviews'] += 1
+        if direct_tokens is not None:
+            from concurrent.futures import Future
+            future = Future()
+            future.set_result((direct_tokens, False, False))
+            self.span_metrics['asr_timestamps_used'] += 1
+        else:
+            pcm = self.pcm.read(start, end)
+            future = self.span_executor.submit(self._align_with_focus,
+                pcm, text, start, copies, candidates[0]['sample_start'])
+            self.span_metrics['fallback_alignment_used'] += 1
+        self.span_job = {'future': future,
+                         'segments': copies, 'text': text, 'runs': runs, 'start': start,
+                         'candidate': candidates[0]['sample_start'], 'queued_at': time.monotonic(),
+                         'refine_only': refine_only,
+                         'turn_boundaries': tuple(event['sample_start'] for event in self.turn_confirmed
+                                                  if start <= event['sample_start'] < end),
+                         'asr_timestamps': direct_tokens is not None}
+        self.span_metrics['queued'] += 1
+        if direct_tokens is not None:
+            self._poll_span_review()
+
+    def _remember_timed_sources(self, segments, tokens, event_start):
+        """Retain only bounded token-time metadata for a possible next-event turn."""
+        if not tokens or not segments:
+            return
+        absolute = [{**token, 'sample_start': token['sample_start'] + event_start,
+                     'sample_end': token['sample_end'] + event_start} for token in tokens]
+        try:
+            mapped = align_text_bytes(''.join(part['raw_asr_text'] for part in segments), absolute)
+        except ValueError:
+            return
+        offset = 0
+        for part in segments:
+            length = len(part['raw_asr_text'].encode('utf-8'))
+            members = [token for token, mapping in zip(absolute, mapped)
+                       if offset <= mapping['char_byte_start'] and
+                       mapping['char_byte_end'] <= offset + length]
+            try:
+                align_text_bytes(part['raw_asr_text'], members)
+            except ValueError:
+                pass
+            else:
+                identifier = part['segment_id']
+                self.timed_source_tokens[identifier] = members
+                self.timed_source_order.append(identifier)
+            offset += length
+        while len(self.timed_source_order) > 32:
+            self.timed_source_tokens.pop(self.timed_source_order.popleft(), None)
+
+    def _align_with_focus(self, pcm, text, start, segments, candidate):
+        """Re-align one bounded acoustic neighborhood if the first pass coalesces words.
+
+        The first pass chooses only a text window. All displayed word times
+        still come from the focused audio pass, never from character ratios.
+        """
+        if self.span_client is None:
+            started = time.monotonic()
+            self.span_client = LiveAlignerClient(self.span_worker_command, self.span_model_path)
+            self.span_metrics['model_load_ms'] = round((time.monotonic()-started)*1000)
+        tokens = self.span_client.align(pcm, text, start)
+        mapped = align_text_bytes(text, tokens)
+        boundaries = []
+        offset = 0
+        for segment in segments[:-1]:
+            offset += len(segment['text'].encode('utf-8'))
+            boundaries.append(offset)
+        suspect = any(any(token['char_byte_start'] < boundary < token['char_byte_end']
+                          for boundary in boundaries) or
+                      token['char_byte_end'] - token['char_byte_start'] > 18
+                      for token in mapped)
+        if not suspect:
+            return tokens, False, False
+        window_start = max(start, candidate-2*16000)
+        window_end = min(start+len(pcm), candidate+round(2.5*16000))
+        if window_end-window_start > round(4.5*16000):
+            window_end = window_start+round(4.5*16000)
+        indexes = [i for i, item in enumerate(tokens)
+                   if item['sample_end'] >= window_start and item['sample_start'] <= window_end]
+        if not indexes:
+            return tokens, False, False
+        first, last = indexes[0], indexes[-1]
+        encoded = text.encode('utf-8')
+        focus_text = encoded[mapped[first]['char_byte_start']:mapped[last]['char_byte_end']].decode('utf-8')
+        if not focus_text.strip() or len(focus_text) > 300:
+            return tokens, False, False
+        focus_pcm = pcm[window_start-start:window_end-start]
+        try:
+            focused = self.span_client.align(focus_pcm, focus_text, window_start)
+            align_text_bytes(focus_text, focused)
+            combined = tokens[:first] + focused + tokens[last+1:]
+            align_text_bytes(text, combined)
+            return combined, True, True
+        except (LiveAlignerError, ValueError):
+            return tokens, True, False
+
+    def _poll_span_review(self, *, wait_seconds=0):
+        job = getattr(self, 'span_job', None)
+        if job is None:
+            return
+        future = job['future']
+        if wait_seconds:
+            try:
+                future.result(timeout=wait_seconds)
+            except Exception:
+                pass
+        if not future.done():
+            return
+        self.span_job = None
+        self.span_metrics['alignment_ms'].append(round((time.monotonic()-job['queued_at'])*1000))
+        try:
+            tokens, focus_attempted, focus_accepted = future.result()
+            self.span_metrics['focus_attempts'] += int(focus_attempted)
+            self.span_metrics['focus_accepted'] += int(focus_accepted)
+            current = [self.recent_segments.get(part['segment_id']) for part in job['segments']]
+            if any(value is None or value['text'] != part['text'] or
+                   value['text_revision'] != part['text_revision']
+                   for value, part in zip(current, job['segments'])):
+                self.span_metrics['skipped_stale_text'] += 1
+                return
+            source_boundaries = []
+            offset = 0
+            for part in job['segments'][:-1]:
+                offset += len(part['text'].encode('utf-8'))
+                source_boundaries.append(offset)
+            attributed = attribute_words(job['text'], tokens, job['runs'], merge=False,
+                turn_boundaries=job['turn_boundaries'],
+                boundary_guard_ms=self.config.boundary_guard_ms,
+                group_short_asr_tokens=job['asr_timestamps'],
+                source_byte_boundaries=tuple(source_boundaries),
+                same_speaker_bridge_ms=self.config.same_speaker_bridge_ms)
+            split = split_source_spans(job['segments'], attributed)
+            if job['refine_only'] and any(
+                    not target.get('speaker_spans') or
+                    not is_monotonic_speaker_refinement(target['speaker_spans'], spans)
+                    for target, spans in zip(current, split)):
+                return
+            edits = []
+            for part, spans, target in zip(job['segments'], split, current):
+                edit = {'segment_id': part['segment_id'],
+                        'previous_revision': target.get('speaker_span_revision', 0),
+                        'revision': target.get('speaker_span_revision', 0) + 1,
+                        'base_text_revision': target['text_revision'],
+                        'base_text_sha256': text_hash(target['text']), 'spans': spans}
+                validate_span_edit(target, edit)
+                edits.append(edit)
+            if not any(len(edit['spans']) > 1 or any(span['speaker_status'] != target['speaker_status'] or
+                   span['speaker_ids'] != target['speaker_ids'] for span in edit['spans'])
+                   for edit, target in zip(edits, current)):
+                return
+            payload = {'schema_version': 'live.speaker_span_revision.v1',
+                       'policy_id': self.config.word_alignment_policy, 'edits': edits}
+            saved = self.journal.append('speaker_span_revision', payload)
+            for edit, target in zip(edits, current):
+                target['speaker_spans'] = edit['spans']
+                target['speaker_span_revision'] = edit['revision']
+                self.span_candidate_by_source[edit['segment_id']] = job['candidate']
+                self.span_text_by_source[edit['segment_id']] = target['text']
+                source_start = target['canonical_sample_start']
+                source_end = target['canonical_sample_end']
+                self.span_acoustic_by_source[edit['segment_id']] = [
+                    {**run, 'sample_start': max(source_start, run['sample_start']),
+                     'sample_end': min(source_end, run['sample_end'])}
+                    for run in job['runs']
+                    if run['sample_start'] < source_end and run['sample_end'] > source_start]
+            self._emit('speaker_span_revision', edits=edits,
+                       policy_id=payload['policy_id'],
+                       journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+            self.span_metrics['published'] += 1
+        except Exception:
+            self.span_metrics['alignment_failed'] += 1
+
+    def _retry_span_after_text_revision(self, edits):
+        """Invalidate old byte offsets and retry only while evidence is bounded."""
+        if getattr(self, 'strategy_version', None) != 8:
+            return
+        affected = set()
+        prior = {}
+        for edit in edits:
+            target = self.recent_segments.get(edit['segment_id'])
+            if target is None or not target.get('speaker_spans'):
+                continue
+            old_text = self.span_text_by_source.get(edit['segment_id'])
+            if old_text is not None:
+                prior[edit['segment_id']] = (old_text, target['speaker_spans'])
+            target['speaker_spans'] = None
+            target['speaker_status'], target['speaker_ids'] = 'unknown', []
+            self.context_speaker_locked_unknown.add(edit['segment_id'])
+            candidate = self.span_candidate_by_source.get(edit['segment_id'])
+            if candidate is None:
+                self.span_metrics['skipped_unavailable'] += 1
+                continue
+            affected.add(candidate)
+        for candidate in affected:
+            pair = sorted((part for identifier, part in self.recent_segments.items()
+                           if self.span_candidate_by_source.get(identifier) == candidate),
+                          key=lambda part: part['canonical_sample_start'])
+            if (not 1 <= len(pair) <= 2 or
+                    any(left['canonical_sample_end'] != right['canonical_sample_start']
+                        for left, right in zip(pair, pair[1:])) or
+                    not pair[0]['canonical_sample_start'] <= candidate < pair[-1]['canonical_sample_end'] or
+                    not any(event['sample_start'] == candidate for event in self.turn_confirmed)):
+                self.span_metrics['skipped_unavailable'] += 1
+                continue
+            self.span_reviewed_candidates.discard(candidate)
+            self._schedule_span_review(pair, pair[0]['canonical_sample_start'],
+                                       pair[-1]['canonical_sample_end'])
+        rebased = []
+        recovered_count = 0
+        for edit in edits:
+            target = self.recent_segments.get(edit['segment_id'])
+            if target is None or target.get('speaker_spans') or edit['segment_id'] not in prior:
+                continue
+            old_text, old_spans = prior[edit['segment_id']]
+            spans = rebase_edge_spans(old_text, target['text'], old_spans,
+                                     target['canonical_sample_start'],
+                                     target['canonical_sample_end'])
+            if not spans:
+                continue
+            spans, recovered = recover_rebased_edge_acoustic(old_text, target['text'], spans,
+                self.span_acoustic_by_source.get(edit['segment_id'], []))
+            proposal = {'segment_id': edit['segment_id'],
+                        'previous_revision': target.get('speaker_span_revision', 0),
+                        'revision': target.get('speaker_span_revision', 0) + 1,
+                        'base_text_revision': target['text_revision'],
+                        'base_text_sha256': text_hash(target['text']), 'spans': spans}
+            try:
+                validate_span_edit(target, proposal)
+            except ValueError:
+                continue
+            rebased.append(proposal)
+            recovered_count += int(recovered)
+        if rebased:
+            payload = {'schema_version': 'live.speaker_span_revision.v1',
+                       'policy_id': 'acoustic_text_edge_rebase_v2' if recovered_count else
+                                    'conservative_text_edge_rebase_v1', 'edits': rebased}
+            saved = self.journal.append('speaker_span_revision', payload)
+            for proposal in rebased:
+                target = self.recent_segments[proposal['segment_id']]
+                target['speaker_spans'] = proposal['spans']
+                target['speaker_span_revision'] = proposal['revision']
+                self.span_text_by_source[proposal['segment_id']] = target['text']
+            self._emit('speaker_span_revision', edits=rebased,
+                       policy_id=payload['policy_id'],
+                       journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+            self.span_metrics['text_rebases'] += len(rebased)
+            self.span_metrics['edge_acoustic_relabels'] += recovered_count
+
+    def _capture_context_windows(self):
+        """Decode only bounded recent audio after an opt-in B4 hard cut."""
+        pending = self.context_pending
+        if pending is None:
+            return
+        seam = pending['seam']
+        for second in range(1, self.context_right_seconds + 1):
+            if second in pending['windows'] or self.pcm.end < seam + second * 16000:
+                continue
+            start, end = seam - (8 - second) * 16000, seam + second * 16000
+            if self.pcm.start > start:
+                self.review_metrics['context_skipped'] += 1
+                pending['windows'][second] = ''
+                continue
+            began = time.monotonic()
+            try:
+                pending['windows'][second] = self.final_asr.decode(self.pcm.read(start, end))
+            except Exception:
+                # An optional re-decode may fail; the original captured audio
+                # and confirmed B2 text remain available.
+                pending['windows'][second] = ''
+                self.review_metrics['context_skipped'] += 1
+                continue
+            self.review_metrics['context_windows'] += 1
+            self.review_metrics['context_decode_ms'] += round((time.monotonic() - began) * 1000)
+
+    def _finish_context_review(self, segments, start):
+        pending = self.context_pending
+        self.context_pending = None
+        if pending is None or not segments or start != pending['seam']:
+            return
+        left = self.recent_segments.get(pending['left_id'])
+        right = segments[0]
+        if (left is None or left.get('text_revision', 0) or right.get('text_revision', 0)):
+            self.review_metrics['context_skipped'] += 1
+            return
+        if (self.strategy_version in (6, 7, 8) and
+                'speaker_change_before_text_split' in right.get('flags', [])):
+            # A mixed speaker span has no word-level ownership. Stage one
+            # must not use its new unknown label to enable extra ASR edits.
+            self.review_metrics['context_skipped'] += 1
+            return
+        def view(item):
+            return {'id': item['segment_id'], 'session_id': self.session_id,
+                    'text': item['text'], 'speaker_status': item['speaker_status'],
+                    'speaker_ids': item['speaker_ids'],
+                    'canonical_sample_start': item['canonical_sample_start'],
+                    'canonical_sample_end': item['canonical_sample_end']}
+        left_view, right_view = view(left), view(right)
+        speaker_policy = 'uncertain_right_v1' if self.strategy_version in (5, 6, 7, 8) else 'strict'
+        proposal = None
+        for second in range(2, self.context_right_seconds + 1):
+            first, next_ = pending['windows'].get(second - 1), pending['windows'].get(second)
+            if not first or not next_:
+                continue
+            proposal = propose_revision(left_view, right_view, first, next_,
+                                        speaker_policy=speaker_policy)
+            if proposal:
+                break
+        gate = speaker_gate(left_view, right_view, policy=speaker_policy)
+        if (proposal is None and self.strategy_version in (5, 6, 7, 8) and
+                gate in ('unassigned_right', 'right_overlap_contains_left') and
+                pending['windows'].get(2) and
+                self.pcm.start <= pending['seam'] - 5 * 16000 and
+                self.pcm.end >= pending['seam'] + 3 * 16000):
+            bucket = pending['seam'] // (60 * 16000)
+            if self.context_extra_buckets.get(bucket, 0) < self.config.uncertain_right_extra_windows_per_minute:
+                self.context_extra_buckets[bucket] = self.context_extra_buckets.get(bucket, 0) + 1
+                began = time.monotonic()
+                try:
+                    third = self.final_asr.decode(self.pcm.read(
+                        pending['seam'] - 5 * 16000, pending['seam'] + 3 * 16000))
+                except Exception:
+                    self.review_metrics['context_skipped'] += 1
+                else:
+                    self.review_metrics['context_windows'] += 1
+                    self.review_metrics['context_uncertain_right_windows'] += 1
+                    self.review_metrics['context_decode_ms'] += round((time.monotonic() - began) * 1000)
+                    proposal = propose_revision(left_view, right_view,
+                        pending['windows'][2], third, speaker_policy=speaker_policy)
+        if proposal is None:
+            return
+        edits = []
+        for item in proposal['edits']:
+            target = self.recent_segments[item['segment_id']]
+            if item['text'] != target['text']:
+                edits.append({'segment_id': item['segment_id'],
+                              'previous_revision': target['text_revision'],
+                              'revision': target['text_revision'] + 1,
+                              'before_sha256': item['before_sha256'],
+                              'text': item['text']})
+        if not edits:
+            return
+        policy_id = ('bounded_right_context_speaker_v2' if self.strategy_version in (5, 6, 7, 8) else
+                     'bounded_right_context_v1')
+        payload = {'schema_version': 'live.text_revision.v1', 'edits': edits,
+                   'evidence_kind': 'overlap_audio_agreement', 'policy_id': policy_id}
+        saved = self.journal.append('text_revision', payload)
+        for edit in edits:
+            target = self.recent_segments[edit['segment_id']]
+            target['text'], target['text_revision'] = edit['text'], edit['revision']
+        self._emit('text_revision', edits=edits,
+                   evidence_kind='overlap_audio_agreement', policy_id=policy_id,
+                   journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+        self._retry_span_after_text_revision(edits)
+        self.review_metrics['context_revisions'] += 1
+        if proposal['speaker_gate'] != 'same_acoustic_label':
+            self.review_metrics['context_uncertain_right_revisions'] += 1
+        if proposal['speaker_gate'] == 'unassigned_right' and right['speaker_status'] == 'unknown':
+            self.context_speaker_locked_unknown.add(right['segment_id'])
+            self.review_metrics['context_unknown_speaker_locks'] += 1
+        self.review_metrics['text_revisions'] += len(edits)
+
     def _submit(self, start, end):
         start = max(start, self.committed_end)
         if end <= start:
@@ -302,7 +910,11 @@ class LiveSession:
             self._submit(start, cut)
             start = cut
         self.source_seq += 1
-        text = self.final_asr.decode(self.pcm.read(start, end))
+        asr_tokens = None
+        if self.strategy_version == 8:
+            text, asr_tokens = self.final_asr.decode_timed(self.pcm.read(start, end))
+        else:
+            text = self.final_asr.decode(self.pcm.read(start, end))
         self._nemo_poll()
         segments = []
         if text:
@@ -326,6 +938,27 @@ class LiveSession:
                                   "independent_asr_text": self.final_asr.decode(self.pcm.read(a, b))})
                 if len(parts) == len(bounds) - 1:
                     group = verified_split_group(event_id, start, end, text, parts, self.config) or group
+            if self.strategy_version in (6, 7, 8) and len(group['segments']) > 1:
+                # The existing split has independent ASR for both sides, but
+                # its timestamp may lag an acoustically emerging successor.
+                # With no word times, demote only the potentially mixed left
+                # text span; never move its words or invent a precise owner.
+                for left_part, right_part in zip(group['segments'], group['segments'][1:]):
+                    if (left_part['speaker_status'] != 'assigned' or
+                            right_part['speaker_status'] != 'assigned' or
+                            len(left_part['speaker_ids']) != 1 or
+                            len(right_part['speaker_ids']) != 1):
+                        continue
+                    early = confirmed_early_speaker_turn(
+                        self.frames, self.nemo.frame_seconds,
+                        left_part['sample_start'], left_part['sample_end'],
+                        right_part['sample_end'], left_part['speaker_ids'][0],
+                        right_part['speaker_ids'][0], self.config)
+                    if early is not None:
+                        left_part['speaker_status'] = 'unknown'
+                        left_part['speaker_ids'] = []
+                        left_part['flags'] = ['speaker_change_before_text_split']
+                        self.review_metrics['speaker_tail_guarded'] += 1
             segments = []
             for part in group["segments"]:
                 segments.append({"segment_id": part["segment_id"], "source_event_id": event_id,
@@ -348,6 +981,8 @@ class LiveSession:
                     segment['text_revision'] = 0
                     self.recent_segments[segment['segment_id']] = segment
                 self._commit_hotwords(segments)
+            if self.strategy_version == 8:
+                self._remember_timed_sources(segments, asr_tokens, start)
             for segment in segments:
                 if segment["speaker_status"] == "unknown" and segment["flags"] == ["speaker_uncertain"]:
                     self.pending_speaker_revisions.append({"segment_id": segment["segment_id"],
@@ -371,7 +1006,32 @@ class LiveSession:
         if self.review_enabled and segments:
             self._propose_nearline(segments, preview_text)
             self._poll_review()
-        self.pcm.release_before(max(self.pcm.start, min(self.pcm.end, end - 40000 if self.review_enabled else end - 8000)))
+        if self.strategy_version in (4, 5, 6, 7, 8):
+            self._finish_context_review(segments, start)
+            if (segments and end - start == 8 * 16000 and
+                    segments[-1]['canonical_sample_end'] == end):
+                bucket = end // (60 * 16000)
+                if self.context_buckets.get(bucket, 0) < 6:
+                    self.context_buckets[bucket] = self.context_buckets.get(bucket, 0) + 1
+                    self.context_pending = {'seam': end,
+                                            'left_id': segments[-1]['segment_id'], 'windows': {}}
+        self._schedule_span_review(segments, start, end, asr_tokens)
+        if self.strategy_version == 8:
+            for part in segments:
+                if (part.get('speaker_spans') and
+                        part['speaker_spans'][-1]['speaker_status'] == 'unknown' and
+                        part['speaker_spans'][-1]['canonical_sample_end'] >=
+                        part['canonical_sample_end'] - 800 * 16):
+                    self.pending_tail_refresh.append({
+                        'ids': [part['segment_id']],
+                        'start': part['canonical_sample_start'],
+                        'end': part['canonical_sample_end']})
+            while len(self.pending_tail_refresh) > 2:
+                self.pending_tail_refresh.popleft()
+        self.previous_span_segments = segments
+        retain = (7 * 16000 if self.context_pending else
+                  40000 if self.review_enabled else 8000)
+        self.pcm.release_before(max(self.pcm.start, min(self.pcm.end, end - retain)))
 
     def _propose_nearline(self, segments, preview_text):
         if not self.review_llama.is_file() or not self.review_model.is_file():
@@ -444,6 +1104,7 @@ class LiveSession:
             self._emit('text_revision', edits=batch, evidence_kind='user_hotword',
                        policy_id='explicit_hotwords_v1', journal_seq=saved['seq'],
                        journal_hash=saved['entry_hash'])
+            self._retry_span_after_text_revision(batch)
             self.review_metrics['text_revisions'] += len(batch)
 
     def _commit_review(self, candidate, choice):
@@ -468,6 +1129,7 @@ class LiveSession:
         self._emit('text_revision', edits=edits, evidence_kind=candidate['kind'],
                    policy_id='nearline_phonetic_v1', journal_seq=saved['seq'],
                    journal_hash=saved['entry_hash'])
+        self._retry_span_after_text_revision(edits)
         self.review_metrics['text_revisions'] += 1
         return True
 
@@ -486,6 +1148,10 @@ class LiveSession:
             if (segment_id not in protected and
                     segment['canonical_sample_end'] < oldest):
                 del self.recent_segments[segment_id]
+                if self.strategy_version == 8:
+                    self.span_candidate_by_source.pop(segment_id, None)
+                    self.span_text_by_source.pop(segment_id, None)
+                    self.span_acoustic_by_source.pop(segment_id, None)
 
     def _poll_review(self, *, wait_seconds=0, start_new=True):
         if not getattr(self, 'review_executor', None):
@@ -521,6 +1187,7 @@ class LiveSession:
         self._prune_recent_review_text()
 
     def audio(self, payload):
+        self._poll_span_review()
         self._poll_review()
         if not self.started or len(payload) < AUDIO_META.size:
             raise LiveSessionError("LIVE_PROTOCOL_INVALID")
@@ -537,6 +1204,8 @@ class LiveSession:
         if end > self.request["remaining_capture_ms"] * 16 or start != self.pcm.end:
             raise LiveSessionError("LIVE_DURATION_LIMIT")
         self.pcm.append(start, canonical)
+        if getattr(self, 'strategy_version', 1) in (4, 5, 6, 7, 8):
+            self._capture_context_windows()
         self.vad.accept_waveform(canonical)
         self.nemo.push(canonical)
         if end - self.last_nemo_poll >= self.config.nemo_poll_ms * 16:
@@ -580,7 +1249,10 @@ class LiveSession:
         if self.active_start is None and self.vad.empty() and not speaking:
             # Silence can last an hour; keep only a short in-memory preroll.
             reserve = None
-            if (getattr(self, 'review_enabled', False) and self.last_segment and
+            if (getattr(self, 'strategy_version', 1) in (4, 5, 6, 7, 8) and self.context_pending and
+                    end - self.context_pending['seam'] <= 8 * 16000):
+                reserve = self.context_pending['seam'] - 7 * 16000
+            elif (getattr(self, 'review_enabled', False) and self.last_segment and
                     self.last_segment['canonical_sample_end'] -
                     self.last_segment['canonical_sample_start'] ==
                     self.config.max_segment_ms * 16 and
@@ -605,7 +1277,16 @@ class LiveSession:
         if self.active_start is not None and self.pcm.end > self.active_start:
             self._submit(self.active_start, self.pcm.end)
         self._nemo_poll(finish=True)
-        if getattr(self, 'contract_version', 1) == 2:
+        self._poll_span_review(wait_seconds=8)
+        if getattr(self, 'turn_tracker', None):
+            for run in self.turn_tracker.finish():
+                self._write_shadow_run(run)
+            if self.turn_shadow_pending:
+                self.turn_shadow.write(json.dumps({'kind': 'run', **self.turn_shadow_pending}, ensure_ascii=False) + '\n')
+                self.turn_shadow_pending = None
+            self.turn_shadow.write(json.dumps({'kind': 'summary', **self.turn_tracker.counters}) + '\n')
+            self.turn_shadow.flush()
+        if getattr(self, 'contract_version', 1) in (2, 3):
             if self.pending_preview and self.review_ranker:
                 prior, alternative = self.pending_preview
                 self.review_pending.extend(intra_candidates(prior, alternative, self.review_ranker))
@@ -619,8 +1300,10 @@ class LiveSession:
         previous_seq, previous_hash = self.journal.seq, self.journal.hash
         payload = {"reason_code": value["reason_code"], "previous_seq": previous_seq,
                    "previous_hash": previous_hash, "canonical_sample_end": self.clock.next_canonical}
-        if getattr(self, 'contract_version', 1) == 2:
+        if getattr(self, 'contract_version', 1) in (2, 3):
             payload['nearline_metrics'] = self.review_metrics
+        if getattr(self, 'strategy_version', None) == 8:
+            payload['span_metrics'] = self.span_metrics
         item = self.journal.append("stopped", payload)
         self._emit("stopped", reason_code=value["reason_code"],
                    captured_ms=self.clock.next_canonical // 16,
@@ -631,8 +1314,14 @@ class LiveSession:
         if self.review_executor:
             self.review_cancel.set()
             self.review_executor.shutdown(wait=False, cancel_futures=True)
+        if self.span_client:
+            self.span_client.close()
+        if self.span_executor:
+            self.span_executor.shutdown(wait=False, cancel_futures=True)
         if self.journal:
             self.journal.close()
+        if self.turn_shadow:
+            self.turn_shadow.close()
         self.nemo.close()
         self.preview.close()
         self.final_asr.close()
@@ -641,7 +1330,9 @@ class LiveSession:
 def execute(request_path: str, runtime: dict):
     request = json.loads(Path(request_path).read_text(encoding="utf-8"))
     if request.get("schema_version") not in ("live.session.request.v1", "live.session.request.v2",
-                                              "live.session.request.v3"):
+                                              "live.session.request.v3", "live.session.request.v4",
+                                              "live.session.request.v5", "live.session.request.v6",
+                                              "live.session.request.v7", "live.session.request.v8"):
         raise LiveSessionError("LIVE_PROTOCOL_INVALID")
     if (runtime.get("schema_version") == "runtime_manifest.v2" and
             request.get("managed_data_root") != runtime.get("managed_data_root")):

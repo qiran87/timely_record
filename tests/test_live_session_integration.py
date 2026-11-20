@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.live_algorithm import AlgorithmConfig, WholeSpanConfig
+from src.live_algorithm import AlgorithmConfig, LiveB4Config, WholeSpanConfig
 from src.live_journal import read_prefix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +27,51 @@ def frame(kind, payload):
 
 @unittest.skipUnless(BASE.is_dir() and PREVIEW.is_dir() and SPEAKER.is_file(), "local models unavailable")
 class LiveSessionIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT / 'runs/probes/chinese_12s.wav').is_file(),
+                         'local speech fixture unavailable')
+    def test_b4_context_windows_preserve_v2_journal_and_audio_bound(self):
+        audio_path = ROOT / 'runs/probes/chinese_12s.wav'
+        with tempfile.TemporaryDirectory(prefix='timely-live-b4-') as directory:
+            data = Path(directory)
+            job, run, session = (str(uuid.uuid4()) for _ in range(3))
+            runtime = data / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2',
+                'protocol_major': 1, 'managed_data_root': str(data), 'model_root': str(BASE),
+                'speaker_runner_command': [str(SPEAKER)],
+                'llama_path': str(ROOT / 'deps_store/build/llama/bin/llama-completion')}))
+            request = data / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live.session.request.v4',
+                'job_id': job, 'run_id': run, 'session_id': session,
+                'capture_index': 1, 'managed_data_root': str(data),
+                'remaining_capture_ms': 20000, 'asr_strategy_id': 'B4',
+                'algorithm_config_sha256': LiveB4Config().digest(),
+                'preview_model_root': str(PREVIEW), 'context_right_seconds': 3}))
+            with wave.open(str(audio_path)) as source:
+                pcm = np.frombuffer(source.readframes(source.getnframes()),
+                                    dtype='<i2').astype('<f4') / 32768
+            packets = []
+            for seq, start in enumerate(range(0, len(pcm), 1600)):
+                chunk = pcm[start:start + 1600]
+                payload = struct.pack('<16sQQIBBI', uuid.UUID(session).bytes,
+                    seq, start, 16000, 1, 1, len(chunk)) + chunk.astype('<f4').tobytes()
+                packets.append(frame(2, payload))
+            process = subprocess.run([str(ROOT / '.venv-demo/bin/python'),
+                str(ROOT / 'src/timely_record.py'), '--live-session', '--request-file', str(request),
+                '--runtime-manifest', str(runtime)],
+                input=frame(1, json.dumps({'session_id': session}).encode()) + b''.join(packets) +
+                      frame(3, json.dumps({'session_id': session,
+                                           'reason_code': 'USER_FINISHED'}).encode()),
+                capture_output=True, timeout=180)
+            self.assertEqual(process.returncode, 0, process.stderr.decode(errors='replace'))
+            events = [json.loads(line) for line in process.stdout.splitlines()]
+            self.assertEqual(events[0]['asr_strategy_id'], 'B4')
+            self.assertEqual(events[-1]['kind'], 'stopped')
+            journal = data / 'runs' / job / run / 'live_transcript.journal.v2.jsonl'
+            saved = read_prefix(journal)
+            self.assertFalse(saved['damaged'])
+            self.assertEqual(saved['entries'][0]['payload']['context_right_seconds'], 3)
+            self.assertGreaterEqual(saved['entries'][-1]['payload']['nearline_metrics']['context_windows'], 1)
+
     @unittest.skipUnless(QWEN06.is_dir() and (ROOT / 'runs/probes/chinese_12s.wav').is_file(),
                          'local candidate and speech fixture unavailable')
     def test_b3_candidate_preserves_v2_journal_contract_and_has_real_final_text(self):

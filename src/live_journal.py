@@ -12,7 +12,8 @@ from pathlib import Path
 
 ZERO_HASH = "0" * 64
 MAX_ENTRY_BYTES = 128 * 1024
-KINDS = {"started", "final", "speaker_revision", "text_revision", "gap", "stopped"}
+KINDS = {"started", "final", "speaker_revision", "speaker_span_revision",
+         "text_revision", "gap", "stopped"}
 
 
 class JournalError(ValueError):

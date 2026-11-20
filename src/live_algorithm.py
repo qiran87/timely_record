@@ -51,6 +51,55 @@ class LiveB2Config(AlgorithmConfig):
     hotword_policy: str = "explicit_hotwords_v1"
 
 
+@dataclass(frozen=True)
+class LiveB4Config(LiveB2Config):
+    """Opt-in B2-compatible context review, with its own config identity."""
+
+    context_review_policy: str = "bounded_right_context_v1"
+
+
+@dataclass(frozen=True)
+class LiveB5Config(LiveB4Config):
+    """Opt-in review for a seam whose right speaker remains uncertain."""
+
+    context_review_policy: str = "bounded_right_context_speaker_v2"
+    speaker_gate_policy: str = "uncertain_right_v1"
+    uncertain_right_extra_windows_per_minute: int = 2
+
+
+@dataclass(frozen=True)
+class LiveB6Config(LiveB5Config):
+    """Opt-in acoustic guard for a turn that begins before a text split."""
+
+    speaker_tail_policy: str = "confirmed_successor_lookback_v1"
+    speaker_tail_lookback_ms: int = 1500
+    speaker_tail_min_early_ms: int = 320
+
+
+@dataclass(frozen=True)
+class LiveST1Config(LiveB6Config):
+    """Opt-in shadow acoustic timeline; B2/B6 output stays unchanged."""
+
+    speaker_turn_policy: str = "bounded_acoustic_turn_v1"
+    right_context_frames: int = 1
+    candidate_min_ms: int = 80
+    confirm_min_ms: int = 160
+    max_retro_ms: int = 2500
+    max_pending_ms: int = 1500
+
+
+@dataclass(frozen=True)
+class LiveST2Config(LiveST1Config):
+    """Opt-in word-time attribution from ASR timestamps or bounded fallback."""
+
+    word_alignment_policy: str = "bounded_acoustic_word_v4_mixed_direct_bridge"
+    max_alignment_candidates_per_minute: int = 2
+    max_direct_alignment_events_per_minute: int = 12
+    allow_cold_aligner_fallback: bool = False
+    boundary_guard_ms: int = 160
+    same_speaker_bridge_ms: int = 500
+
+
 class LiveOverloaded(RuntimeError):
     pass
 
@@ -264,6 +313,65 @@ def speaker_evidence(frames: Iterable[tuple[int, tuple[float, ...]]],
             "micro_turn_candidates": micro}
 
 
+def confirmed_early_speaker_turn(
+    frames: Iterable[tuple[int, tuple[float, ...]]], frame_seconds: float,
+    left_start: int, boundary: int, right_end: int,
+    old_speaker: str, new_speaker: str, config: LiveB6Config,
+) -> int | None:
+    """Find sustained, sub-onset successor evidence before a confirmed turn.
+
+    This only marks the old text span as attribution-uncertain. It does not
+    move words or change the acoustically confirmed split without word times.
+    The successor must dominate every other channel for a continuous interval
+    ending at the existing split, after the predecessor has fallen below its
+    offset threshold. A later independently assigned successor is required by
+    the caller; this function cannot create a speaker from text.
+    """
+    if not left_start < boundary < right_end or old_speaker == new_speaker:
+        return None
+    try:
+        old_index = int(old_speaker.removeprefix("speaker_")) - 1
+        new_index = int(new_speaker.removeprefix("speaker_")) - 1
+    except ValueError:
+        return None
+    if old_index < 0 or new_index < 0:
+        return None
+    step = round(frame_seconds * SAMPLE_RATE)
+    if step <= 0:
+        return None
+    earliest = max(left_start, boundary - config.speaker_tail_lookback_ms * SAMPLE_RATE // 1000)
+    selected = []
+    for index, probabilities in frames:
+        sample = round(index * frame_seconds * SAMPLE_RATE)
+        if earliest <= sample < boundary:
+            if max(old_index, new_index) >= len(probabilities):
+                return None
+            selected.append((sample, probabilities))
+    if not selected or boundary - selected[-1][0] > 2 * step:
+        return None
+    run_start = None
+    previous = None
+    for sample, probabilities in reversed(selected):
+        successor = probabilities[new_index]
+        competing = max((value for index, value in enumerate(probabilities)
+                         if index != new_index), default=0.0)
+        qualifies = (successor >= config.speaker_off and
+                     successor - competing >= config.speaker_margin and
+                     probabilities[old_index] < config.speaker_off and
+                     competing < config.speaker_on)
+        if not qualifies or previous is not None and previous - sample > round(1.5 * step):
+            break
+        run_start = sample
+        previous = sample
+    if run_start is None:
+        return None
+    minimum = config.speaker_hysteresis_ms * SAMPLE_RATE // 1000
+    if (boundary - run_start < minimum or
+            boundary - run_start < config.speaker_tail_min_early_ms * SAMPLE_RATE // 1000):
+        return None
+    return run_start
+
+
 def confirmed_group(source_event_id: str, start: int, end: int, raw_text: str,
                     evidence: dict, config: AlgorithmConfig) -> dict:
     """One source event yields one conservative authoritative segment.
@@ -336,13 +444,13 @@ def readable_projection(segment: dict) -> dict:
 def cleanup_candidates(segment: dict) -> list[dict]:
     """Return review-only span hints without editing or deleting raw text.
 
-    These literal patterns are not a production disfluency classifier. A2
+    These broad hints are not a production disfluency classifier. A2
     human labels must determine false positives before any edit policy exists.
     """
     value = segment["raw_asr_text"]
     candidates = []
     for pattern, kind in ((r"(?<!\w)(?:嗯|呃|啊)(?=[，。！？、\s]|$)", "filler"),
-                          (r"就是就是", "possible_repetition")):
+                          (r"(?P<unit>[\u3400-\u9fff]{2,4})(?P=unit)", "possible_repetition")):
         for match in re.finditer(pattern, value):
             candidates.append({"source_seg_id": segment["segment_id"],
                                "start_char": match.start(), "end_char": match.end(),

@@ -209,12 +209,19 @@ def diarize(run: Path, model_dir: Path, num_speakers: int | None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("asr", "align", "diarize"))
-    parser.add_argument("--run", type=Path, required=True)
+    parser.add_argument("stage", choices=("asr", "align", "diarize", "live-align-server"))
+    parser.add_argument("--run", type=Path)
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--num-speakers", type=int)
     parser.add_argument("--max-new-tokens", type=int, default=128)
     args = parser.parse_args()
+    if args.stage == 'live-align-server':
+        if args.run is not None:
+            parser.error('Live align server accepts no run path')
+        from live_aligner_server import serve
+        return serve(args.model_dir)
+    if args.run is None:
+        parser.error('--run is required for this stage')
     if args.stage == "asr":
         if not 32 <= args.max_new_tokens <= 512:
             parser.error("--max-new-tokens must be 32..512")
@@ -226,4 +233,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
