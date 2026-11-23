@@ -1,0 +1,34 @@
+{
+  "schema_version": "vibevoice.candidate.config.v1",
+  "status": "source_experiment_only",
+  "adoption": {
+    "decision": "not_adopted",
+    "decision_date": "2026-11-22",
+    "reason_codes": ["quality_below_baseline", "latency_above_live_budget", "hardware_capacity"],
+    "release_status": "not_for_release"
+  },
+  "source_repository": "https://github.com/microsoft/VibeVoice",
+  "source_commit": "16fb2cb1217c9934a886e1948ffb06120caa2df5",
+  "source_license": "MIT",
+  "model_repository": "microsoft/VibeVoice-ASR-Streaming-1.5B",
+  "model_revision": "4262d23d8a539a6530cf64fbd0b1751ef9a30853",
+  "model_card_license": "mit",
+  "weight_sha256": {
+    "model-00001-of-00003.safetensors": "788e6206a158c614e1e6777ab843baf64ca8a3f555e3cb72c26d5d79b925d4b9",
+    "model-00002-of-00003.safetensors": "4d58b3ce47ac6b0ac5d3b142d54e56f10e02a928cf016b493e9e6a3f91beb75d",
+    "model-00003-of-00003.safetensors": "884b560dcd3024436d8827d32c7e211c545751c099df4ee2196f427"
+  },
+  "checkpoint_geometry": {
+    "sample_rate": 24000,
+    "advance_samples": 70400,
+    "lookahead_samples": 12800
+  },
+  "candidate_python_additions": {
+    "diffusers": "0.35.2",
+    "importlib_metadata": "10.2.0",
+    "lazy_importer": "0.1.0",
+    "zipp": "4.1.2"
+  },
+  "base_python": "config/desktop-conda-osx64-py311-candidate-explicit.txt and config/pylock.desktop.toml",
+  "release_ready": false
+}

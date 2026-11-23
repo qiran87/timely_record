@@ -1,4 +1,4 @@
-"""Bounded acoustic turn timeline for the opt-in ST1 live experiment.
+"""Bounded acoustic turn timeline for explicit ST1 and source-default ST2.
 
 Only frame time, labels and transition reasons leave this module. Activity
 probabilities remain in the Nemotron adapter and are never persisted here.

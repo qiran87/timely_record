@@ -1153,7 +1153,8 @@ def cli():
     parser.add_argument("--finalize-live-task", nargs="?", const="__REQUEST_FILE__")
     parser.add_argument("--auto-review-live", action="store_true")
     parser.add_argument("--live-config-json", action="store_true")
-    parser.add_argument("--live-config-strategy", choices=("B2", "B3", "B4", "B5", "B6", "ST1", "ST2"), default="B2")
+    parser.add_argument("--live-config-strategy", choices=("B2", "B3", "B4", "B5", "B6", "ST1", "ST2"))
+    parser.add_argument("--live-config-foreground-review", action="store_true")
     parser.add_argument("--live-config-right-context-frames", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--runtime-manifest")
     parser.add_argument("--events-jsonl", action="store_true")
@@ -1189,8 +1190,11 @@ def cli():
             args.request_file, args.events_jsonl, args.setup, args.resume)):
             raise DemoError("ARGUMENT_CONFLICT", "Live config query takes no other product arguments")
         from dataclasses import replace
-        from live_algorithm import LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config, LiveST1Config, LiveST2Config, WholeSpanConfig
-        selected = args.live_config_strategy
+        from live_algorithm import LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config, LiveST1Config, LiveST2Config, LiveST2ForegroundConfig, WholeSpanConfig
+        selected = args.live_config_strategy or 'ST2'
+        foreground_review = args.live_config_foreground_review or args.live_config_strategy is None
+        if foreground_review and selected != 'ST2':
+            raise DemoError('ARGUMENT_CONFLICT', 'Foreground review requires ST2')
         if selected not in ('ST1', 'ST2') and args.live_config_right_context_frames != 1:
             raise DemoError('ARGUMENT_CONFLICT', 'Right context frames require ST1 or ST2')
         value = {"schema_version": "live.config.v8" if selected == "ST2" else
@@ -1200,7 +1204,8 @@ def cli():
                  "live.config.v4" if selected == "B4" else
                  "live.config.v3" if selected == "B3" else "live.config.v2",
                  "asr_strategy_id": selected,
-                 "algorithm_config_sha256": (replace(LiveST2Config(), right_context_frames=args.live_config_right_context_frames)
+                 "algorithm_config_sha256": (replace(LiveST2ForegroundConfig() if foreground_review else LiveST2Config(),
+                                                      right_context_frames=args.live_config_right_context_frames)
                                               if selected == 'ST2' else
                                               replace(LiveST1Config(), right_context_frames=args.live_config_right_context_frames)
                                               if selected == 'ST1' else
@@ -1223,9 +1228,11 @@ def cli():
                          right_context_frames=args.live_config_right_context_frames)
         if selected == 'ST2':
             value['word_alignment_policy'] = LiveST2Config().word_alignment_policy
+            if foreground_review:
+                value['foreground_review_policy'] = 'pyannote_word_owner_v2'
         print(json.dumps(value, separators=(",", ":")))
         return 0
-    if args.live_config_strategy != "B2":
+    if args.live_config_strategy is not None or args.live_config_foreground_review:
         raise DemoError("ARGUMENT_CONFLICT", "Live config strategy requires --live-config-json")
     if args.live_session or args.live_session_request:
         if (not args.runtime_manifest or args.live_session and (not args.request_file or args.live_session_request)

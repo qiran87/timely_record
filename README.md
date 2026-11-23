@@ -2,7 +2,7 @@
 
 本项目实现命令行离线流水线。输入本地录音，新 run 的输出目录中固定生成 `meeting_transcript.md`（逐段稿）、`meeting_readable_transcript.md`（带时间和说话人的连续发言稿）和 `meeting_minutes.md`（纪要）；内部阶段 JSON、运行日志与资源指标放在 `runs/`。Markdown 和 run 产物默认不提交到 Git。
 
-实时与文件链路的策略实验、质量／耗时证据、采纳结论及安装包状态统一记录在[策略优化清单](docs/strategy_optimization_register.md)。
+实时与文件链路的策略实验、质量／耗时证据、采纳结论及安装包状态统一记录在[策略优化清单](docs/strategy_optimization_register.md)。需要从录音到三份文档理解当前实时默认链路，可读[实时策略执行指南（小白版）](docs/live_strategy_execution_guide.md)。
 
 ## 当前电脑上运行
 
@@ -76,11 +76,11 @@ node ../private_planning/experiments/217s_stream_vs_file_20261113/run_live_217.m
 
 实时转写的独立算法探针及人工标注评估命令见[实验说明](docs/live_algorithm_probe.md)。核心另有生产协议入口 `--live-session --request-file <绝对路径> --runtime-manifest <绝对路径>` 和 `--finalize-live-task --request-file <绝对路径> --runtime-manifest <绝对路径>`；两者要求 `runtime_manifest.v2` 固定受管数据根，前者通过 stdin 接收内存 PCM、stdout 发送事件，后者只读取已核验文字日志。麦克风权限、任务数据库和界面由桌面应用负责；核心仍可用 `./.venv-demo/bin/python -m unittest discover -s tests -v` 独立验证。内部联调通过不代表模型效果或公开分发已获验收。
 
-应用当前默认的 `live.session.request.v2`／`B2` 仍用 Paraformer 预览和 SenseVoice 正式稿。B2继续使用8秒硬切并保留跨帧尾片重喂；停顿提前切段因完整链路退化已撤回，仅保留实验对照。请求可选 `hotword_corrections: [{"wrong":"误写词","right":"正确词"}]`（最多32条）；仅对明确列出的完整误写做精确替换，先保存`raw_asr_text`，再追加`live.text_revision.v1`，不自动猜测同音词。该列表由应用开始前采集，暂停续录沿用任务原规则；旧B1历史任务不变。此能力及连续修订日志读回修复已进入 2026-11-18 Intel Mac 内测 DMG，构建哈希与验证范围见[策略优化清单](docs/strategy_optimization_register.md)。切点配对实验与结果见[本轮记录](../private_planning/docs/live_meeting_semantics_algorithm_optimization_20261115.md#69-b2-本轮决策停顿切段试验回退显式术语误写落地2026-11-18)。
+应用源码开发联调模式和 2026-11-22 Intel Mac 内测 DMG 均默认 `live.session.request.v8`／`ST2`＋`pyannote_word_owner_v2` 前景字词归属复核；2026-11-18 的旧 DMG 仍使用 `live.session.request.v2`／`B2`。两者都使用 Paraformer 预览与 SenseVoice 正式稿、8 秒硬切与跨帧尾片重喂。停顿提前切段因完整链路退化已撤回。请求可选 `hotword_corrections: [{"wrong":"误写词","right":"正确词"}]`（最多32条）；仅对明确列出的完整误写做精确替换，先保存`raw_asr_text`，再追加`live.text_revision.v1`，不自动猜测同音词。该列表由应用开始前采集，暂停续录沿用任务原规则；旧B1历史任务不变。此能力及连续修订日志读回修复已进入 2026-11-18 Intel Mac 内测 DMG，构建哈希与验证范围见[策略优化清单](docs/strategy_optimization_register.md)。切点配对实验与结果见[本轮记录](../private_planning/docs/live_meeting_semantics_algorithm_optimization_20261115.md#69-b2-本轮决策停顿切段试验回退显式术语误写落地2026-11-18)。
 
 ### 实时双模型候选与回放（B3 开发试验）
 
-核心增加了 `live.session.request.v3`／`B3` 显式试验入口：仍用 Paraformer 流式预览，正式稿可选 SenseVoice、FireRedASR2-CTC、FireRedASR2-AED 完整版或 Qwen3-ASR-0.6B 的 sherpa-onnx INT8 包；正式输入最长 10 秒。请求新增 `final_asr: {"model_id":"firered-aed-int8","model_dir":"<绝对模型目录>"}` 和可选 `nearline_review: false`；模型目录必须匹配 [`config/live_final_asr_candidates.v1.json`](config/live_final_asr_candidates.v1.json) 的文件哈希。`./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy B3` 给出 B3 配置哈希。B3 复用 v2 事件和 journal；当前应用仍固定 B2，候选权重尚未进入下载包或 DMG，**B3 不是应用默认配置**。
+核心增加了 `live.session.request.v3`／`B3` 显式试验入口：仍用 Paraformer 流式预览，正式稿可选 SenseVoice、FireRedASR2-CTC、FireRedASR2-AED 完整版或 Qwen3-ASR-0.6B 的 sherpa-onnx INT8 包；正式输入最长 10 秒。请求新增 `final_asr: {"model_id":"firered-aed-int8","model_dir":"<绝对模型目录>"}` 和可选 `nearline_review: false`；模型目录必须匹配 [`config/live_final_asr_candidates.v1.json`](config/live_final_asr_candidates.v1.json) 的文件哈希。`./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy B3` 给出 B3 配置哈希。B3 复用 v2 事件和 journal；应用源码及 2026-11-22 Intel Mac 内测包默认 ST2，B3 候选权重尚未进入下载包或 DMG，**B3 不是应用默认配置**。
 
 从本目录复跑相同 217 秒原音的模型/提交策略对照（仅生成实验 JSON，不生成产品三稿，也不落盘音频）：
 
@@ -106,25 +106,29 @@ mkdir -p ../private_planning/experiments/live_asr_strategy_20261118
 
 `live.session.request.v4`／`B4` 复用 B2 的 8 秒 SenseVoice 正式段、Paraformer 预览、Nemotron 声学人物证据和 v2 journal。请求必须带 `context_right_seconds: 1|2|3`，配置哈希由 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy B4` 查询。每个持续说话的硬切点最多保留 7 秒左侧 PCM，在右侧累计收到 1、2、3 秒时分别用**同一 SenseVoice 模型**重听一个最长 8 秒的音频窗，每采集分钟最多检查 6 个切点。只有相邻两次重听支持同一新增短语、文字锚点唯一、声学人物标签一致且不更改否定和数字时，才以原子 `text_revision` 修订两个确认段；1 秒配置只有一次观察，因此仅作诊断，不自动改字。原始确认事件及 `raw_asr_text` 保留；已被用户术语规则或旧近线策略修订的段不会再被 B4 覆盖。复核失败、超缓存或人物证据不足时保留基础稿。
 
-B4 目前在采集线程中同步运行额外 SenseVoice 解码；新增音频在切点后 1～3 秒被识别，但**正式修订要等右侧基础段提交后才写入 journal**，最长可能再等接近 8 秒。它尚未达到 1～3 秒内发布稳定文字的目标，也尚未接到桌面应用默认 B2 或内测安装包。该限制与 CPU／缓存开销必须在独立会议和真实麦克风下验收；不能将实验稿当作已上线的产品结果。本地 217 秒配对重跑、三档 `meeting_transcript.md` 和指标见工作区 `private_planning/experiments/live_context_window_20261118/`，决策状态见[策略优化清单](docs/strategy_optimization_register.md)。
+B4 目前在采集线程中同步运行额外 SenseVoice 解码；新增音频在切点后 1～3 秒被识别，但**正式修订要等右侧基础段提交后才写入 journal**，最长可能再等接近 8 秒。它尚未达到 1～3 秒内发布稳定文字的目标，也未作为独立 B4 策略接入桌面应用或内测安装包；应用源码及 2026-11-22 Intel Mac 内测包均用 ST2。该限制与 CPU／缓存开销必须在独立会议和真实麦克风下验收；不能将实验稿当作已上线的产品结果。本地 217 秒配对重跑、三档 `meeting_transcript.md` 和指标见工作区 `private_planning/experiments/live_context_window_20261118/`，决策状态见[策略优化清单](docs/strategy_optimization_register.md)。
 
 ### 人物不确定切点复核（B5 开发试验）
 
 `live.session.request.v5`／`B5` 在 B4 的 2 秒跨窗实验上调整**正式修订门槛**：预算内的持续说话硬切点仍先重听音频，不因两侧人物标签不同而跳过解码。两次重听、唯一文字锚点、数字和否定保护等条件保持不变。人物相同可以照常修订；右段仍是“说话人待核对”，或左段明确为一人且右段“多人同时说话”包含此人时，也允许有声学一致证据的短语进入右段。明确不同人物、左侧未知但右侧已明确、以及成员集合变化的两个“多人”标签继续弃权，避免把切点词强行归给某个明确人物。若右段未知且本轮发生修订，后续不将该段自动改标为明确人物。前两次观察未形成候选且右侧人物不确定时，每采集分钟最多另取 2 个切点各做一次 +3 秒观察；仍需相邻两次观察一致。B5 查询哈希：`./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy B5`。
 
-B5 仅为核心显式实验请求，应用与安装包仍使用 B2。和 B4 一样，正式修订要等右侧确认段提交，不能把 +1～3 秒的音频观察时间当作文字发表延迟。217 秒录音的输出、配对指标和放行/弃权分析见工作区 `private_planning/experiments/live_context_speaker_gate_20261119/`。
+B5 仅为核心显式实验请求，应用源码及 2026-11-22 Intel Mac 内测包均默认 ST2。和 B4 一样，正式修订要等右侧确认段提交，不能把 +1～3 秒的音频观察时间当作文字发表延迟。217 秒录音的输出、配对指标和放行/弃权分析见工作区 `private_planning/experiments/live_context_speaker_gate_20261119/`。
 
 ### 声学换人尾段保护（B6 开发试验）
 
 `live.session.request.v6`／`B6` 保留 B5 模型与复核流程，仅在一个 8 秒正式事件内部已经通过独立 ASR 验证 A→B 人物拆分时，检查旧拆分点之前最长 1.5 秒的 Nemotron 帧概率。若新人在旧人退出后持续至少 320 ms 高于旧人及其他人、概率达到已有 `speaker_off` 而暂未达到确认的 `speaker_on`，才撤销左段“全由旧人说”的确定标签，标记为“说话人切换 · 词语归属待核对”；右段已确认的人物不改。该策略**不移动切点、不改字、不用语义猜测谁说了哪一个词**。因没有词级时刻，整条左侧文字暂列待核对，哪一部分属于旧人仍需后续音频与文字对齐；这比将尾句错误归给旧人保守，也降低了已确认人物覆盖率。标记的段不会反过来触发额外 B5 文字跨窗修订。查询哈希：`./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy B6`。
 
-B6 是核心显式实验请求，应用 B2 默认和现有安装包均未切换。配对回放与逐段稿放在工作区 `private_planning/experiments/live_speaker_boundary_20261119/`；需按声学人物真值、错误归属率、待核对覆盖率及真实麦克风延迟独立验收后再决定是否进入默认。
+B6 是核心显式实验请求，应用源码及 2026-11-22 Intel Mac 内测包默认 ST2，均未单独选择 B6。配对回放与逐段稿放在工作区 `private_planning/experiments/live_speaker_boundary_20261119/`；需按声学人物真值、错误归属率、待核对覆盖率及真实麦克风延迟独立验收后再决定是否进入默认。
 
-### 有限前瞻与字词级人物归属（ST1／ST2 源码实验）
+### 有限前瞻与字词级人物归属（ST1 显式实验／ST2 源码及内测包默认）
 
-`ST1` 对 Nemotron 连续人物活动维护近期稳定、换人待确认、未知和重叠状态，最多回看 2.5 秒；只写不含声纹概率的影子摘要。`ST2` 在此基础上读取正式 SenseVoice 同次解码的 token 时间戳，将有声学证据的字词归给人物；证据不足时保留待核对。混合人物来源段也可直接复用该次 ASR 时间戳；短暂未知字词只有受到同人物两侧声学支持、且没有竞争人物或重叠时才回填。后续帧可对来源段尾部做一次只允许未知字词变为已确认人物的复核。一次 `speaker_span_revision` 原子修订最多两条来源段；后来的文字修订使旧字节偏移失效，在原音仍可用时重新对齐，否则保留文字未变部分的原归属。若首尾新增的 1～2 个实质字符恰好对应旧字词时间戳之外 80～400 ms 的空隙，且留存人物声学摘要完整支持同一人、无竞争或重叠，才把新增文字归给该人；其余新增文字仍待核对。仅当时间戳与文字无法完整对应、原音仍在 8 秒缓存内且对齐服务已经就绪，才尝试本机 Qwen 对齐后备；ST2 默认不为此冷启动模型。ST2 使用 v3 journal 和结果合同，旧 v1/v2 仍可读。
+`ST1` 对 Nemotron 连续人物活动维护近期稳定、换人待确认、未知和重叠状态，最多回看 2.5 秒；只写不含声纹概率的影子摘要。`ST2` 在此基础上读取正式 SenseVoice 同次解码的 token 时间戳，将有声学证据的字词归给人物；证据不足时保留待核对。混合人物来源段也可直接复用该次 ASR 时间戳；短暂未知字词只有受到同人物两侧声学支持、且没有竞争人物或重叠时才回填。后续帧可对来源段尾部做一次只允许未知字词变为已确认人物的复核。一次 `speaker_span_revision` 原子修订最多两条来源段；后来的文字修订使旧字节偏移失效，在原音仍可用时重新对齐，否则保留文字未变部分的原归属。若首尾新增的 1～2 个实质字符恰好对应旧字词时间戳之外 80～400 ms 的空隙，且留存人物声学摘要完整支持同一人、无竞争或重叠，才把新增文字归给该人；其余新增文字仍待核对。仅当时间戳与文字无法完整对应、原音仍在 8 秒缓存内且对齐服务已经就绪，才尝试本机 Qwen 对齐后备；ST2 默认不为此冷启动模型。ST2 继承 ST1 的近期换人状态，使用 v3 journal 和结果合同，旧 v1/v2 仍可读。VibeVoice 1.5B 已判定效果和延迟不达标、暂不上线，保留为[独立实验](docs/vibevoice_candidate_execution.md)，不改变这条源码基线。
 
-源码请求的配置哈希分别用 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy ST1` 和 `--live-config-strategy ST2` 查询。桌面应用源码模式可显式设置 `TIMELY_EXPERIMENTAL_LIVE_ST2=1` 联调；普通应用任务仍发 B2，现有安装包不含此实验入口。217 秒开发录音仅证明了合同与局部人物细分，独立人物真值和真人麦克风延迟仍是默认启用前的验收门槛。
+旧显式变体的配置哈希分别用 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy ST1` 和 `--live-config-strategy ST2` 查询；无策略参数的 `--live-config-json` 返回源码默认 ST2＋前景复核。桌面应用源码模式及 2026-11-22 Intel Mac 内测包也默认选择它；旧 B2 包不随源码自动升级。217 秒开发录音仅证明了合同与局部人物细分，独立人物真值和真人麦克风延迟仍未验收。
+
+ST2 的 **前景字词归属复核** 在 v8 请求中传 `foreground_review_policy: "pyannote_word_owner_v2"`，可使用 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy ST2 --live-config-foreground-review` 查询同一配置哈希。运行时清单必须显式提供本机离线 `foreground_worker_command`（源码模式为锁定的桌面 Python 与 `live_foreground_worker.py`，内测包为冻结前景进程）和 `foreground_model_dir`（本地 Community-1 模型目录）；缺失时拒绝启用，不会联网下载或回退到其他模型。工作进程在开始录音前预热，仅对有预算的 ST2 重叠字词使用近 10 秒原音窗；不超过 600 ms 的重叠字词靠窗口末端且缺右侧支持时，至多等 2 秒后以有界 8 秒窗口重试一次，仍计入每分钟最多 3 窗的预算。pyannote 单人主讲视图须覆盖目标字词至少 80%，并与 ASR 时间戳、Nemotron 在字词两侧各至少 160 ms 的同一确定人物证据相符。该人物在邻近干净音频中须累计得到至少 1200 ms 支持且胜过竞争人物至少 3 倍。短附和附近有竞争人物、或 span 内已有确定归属时保持待核对；已确定人物、正文文字和原始声学重叠时间轴不被覆盖。模型失败或超时则保留旧稿。旧版 5% 独说占比分支已移除；本策略不根据音量或远近删除背景人声。运行目录新增私有 `foreground_review_diagnostics.v1.jsonl`：逐候选记录调度、窗口时间、左右确定人物支持时长及弃权原因，不存原音、转写文字、声纹向量或概率。该策略已进入核心与应用源码开发联调默认链路，以及 2026-11-22 Intel Mac 内测冻结引擎／DMG；质量、延迟和安装包证据见策略优化清单 L30／L32／L35。
+
+前景模型在开始录音前加载；暂停或结束会回收后台进程。2026-11-22 Intel Mac 内测包实测首次冻结进程就绪约 214 秒、暖态约 39 秒，录音保存模式第二段首次正式文字 9.756 秒，尚未达到低延迟验收。该改动不更改字词归属门槛。
 
 可选参数：`--summary-lang zh|en|bilingual`（默认双语）、`--meeting-date YYYY-MM-DD`、`--timezone`、`--num-speakers 1..8`（已知**录音中所有清晰可辨声音的总人数**时才传；不传即自动估计，并非“主要讨论者人数”）、`--target host|android`（必须符合实际环境）。中断后用 `./run_demo.sh --resume <run_dir>`；修改模型、程序或输入后应新建 run，不在旧 run 中混用。
 

@@ -78,7 +78,7 @@ class LiveB6Config(LiveB5Config):
 
 @dataclass(frozen=True)
 class LiveST1Config(LiveB6Config):
-    """Opt-in shadow acoustic timeline; B2/B6 output stays unchanged."""
+    """Acoustic turn timeline used by explicit ST1 and inherited by default ST2."""
 
     speaker_turn_policy: str = "bounded_acoustic_turn_v1"
     right_context_frames: int = 1
@@ -90,7 +90,7 @@ class LiveST1Config(LiveB6Config):
 
 @dataclass(frozen=True)
 class LiveST2Config(LiveST1Config):
-    """Opt-in word-time attribution from ASR timestamps or bounded fallback."""
+    """Word-time attribution built on ST1; default source mode adds foreground review."""
 
     context_review_policy: str = "bounded_right_context_local_v1"
     word_alignment_policy: str = "bounded_acoustic_word_v5_onset_edge_rebase"
@@ -99,6 +99,14 @@ class LiveST2Config(LiveST1Config):
     allow_cold_aligner_fallback: bool = False
     boundary_guard_ms: int = 160
     same_speaker_bridge_ms: int = 500
+
+
+@dataclass(frozen=True)
+class LiveST2ForegroundConfig(LiveST2Config):
+    """Source-mode ST2 foreground baseline; the historical L23 hash stays unchanged."""
+
+    foreground_review_policy: str = "pyannote_word_owner_v2"
+    foreground_reviews_per_minute: int = 3
 
 
 class LiveOverloaded(RuntimeError):

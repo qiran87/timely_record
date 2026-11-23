@@ -21,7 +21,7 @@ import uuid
 import numpy as np
 
 from live_algorithm import (AlgorithmConfig, LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config,
-                                LiveST1Config, LiveST2Config,
+                                LiveST1Config, LiveST2Config, LiveST2ForegroundConfig,
                                 WholeSpanConfig, CanonicalFrameClock, LiveOverloaded,
                                 PcmWindow, bounded_quiet_cut, confirmed_early_speaker_turn,
                                 confirmed_group, speaker_evidence,
@@ -42,6 +42,8 @@ from live_word_attribution import (align_text_bytes, attribute_words, split_sour
                                   rebase_edge_spans_with_tokens,
                                   recover_rebased_edge_acoustic,
                                   is_monotonic_speaker_refinement, refine_unknown_spans)
+from live_foreground_review import (PyannoteForegroundClient, needs_right_context_retry,
+                                    propose_foreground_spans)
 
 MAGIC = b"TRL1"
 HEADER = struct.Struct("<4sBBHI")
@@ -162,7 +164,13 @@ class LiveSession:
         self.contract_version = 3 if self.strategy_version == 8 else min(self.strategy_version, 2)
         self.session_id = request["session_id"]
         self.run = safe_run_path(Path(request["managed_data_root"]), request["job_id"], request["run_id"])
-        self.config = (replace(LiveST2Config(), right_context_frames=request.get('right_context_frames', 1))
+        self.foreground_enabled = (self.strategy_version == 8 and
+            request.get('foreground_review_policy') == 'pyannote_word_owner_v2')
+        if (request.get('foreground_review_policy') is not None and
+                not self.foreground_enabled):
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+        self.config = (replace(LiveST2ForegroundConfig() if self.foreground_enabled else LiveST2Config(),
+                               right_context_frames=request.get('right_context_frames', 1))
                        if self.strategy_version == 8 else
                        replace(LiveST1Config(), right_context_frames=request.get('right_context_frames', 1))
                        if self.strategy_version == 7 else
@@ -272,6 +280,31 @@ class LiveSession:
                              'model_load_ms': 0, 'alignment_ms': [],
                              'focus_attempts': 0, 'focus_accepted': 0,
                              'asr_timestamps_used': 0, 'fallback_alignment_used': 0}
+        self.foreground_executor = None
+        self.foreground_cancel = Event()
+        self.foreground_client = None
+        self.foreground_job = None
+        self.foreground_buckets = {}
+        self.foreground_deferred = deque()
+        self.foreground_deferred_keys = set()
+        self.foreground_diagnostics = None
+        self.foreground_worker_command = runtime.get('foreground_worker_command')
+        self.foreground_model_dir = Path(runtime.get('foreground_model_dir', ''))
+        self.foreground_metrics = {'queued': 0, 'reviewed': 0,
+                                   'words_reassigned': 0, 'failed': 0,
+                                   'skipped_busy': 0, 'skipped_budget': 0,
+                                   'skipped_pcm': 0, 'review_ms': []}
+        if self.foreground_enabled:
+            if (not isinstance(self.foreground_worker_command, list) or
+                    len(self.foreground_worker_command) not in (1, 2) or
+                    not all(isinstance(value, str) for value in self.foreground_worker_command) or
+                    not Path(self.foreground_worker_command[0]).is_file() or
+                    (len(self.foreground_worker_command) == 2 and
+                     not Path(self.foreground_worker_command[1]).is_file()) or
+                    not (self.foreground_model_dir / 'config.yaml').is_file()):
+                raise LiveSessionError('MODEL_NOT_READY')
+            self.foreground_executor = ThreadPoolExecutor(max_workers=1,
+                thread_name_prefix='live-foreground')
         if self.strategy_version == 8:
             self.span_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-align')
         self.event_seq = 0
@@ -328,6 +361,10 @@ class LiveSession:
         emit(self.session_id, self.event_seq, kind, version=self.contract_version, **fields)
 
     def ready(self):
+        if self.foreground_enabled:
+            # Prepare the acoustic reviewer before recording starts. Otherwise a
+            # cold frozen worker silently misses the first minutes of speech.
+            self._start_foreground_client()
         fields = {"algorithm_config_sha256": self.config.digest()}
         if self.strategy_version == 3:
             fields["asr_strategy_id"] = "B3"
@@ -348,6 +385,9 @@ class LiveSession:
         if getattr(self, 'turn_tracker', None):
             self.turn_shadow = (self.run / 'speaker_turn_shadow.v1.jsonl').open('w', encoding='utf-8')
         self.journal = JournalWriter(self.run / f"live_transcript.journal.v{self.contract_version}.jsonl")
+        if self.foreground_enabled:
+            path = self.run / 'foreground_review_diagnostics.v1.jsonl'
+            self.foreground_diagnostics = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8')
         started = {"session_id": self.session_id,
                    "capture_index": self.request["capture_index"]}
         if self.strategy_version == 3:
@@ -364,6 +404,19 @@ class LiveSession:
         item = self.journal.append("started", started)
         self.started = True
         self._emit("started", journal_seq=item["seq"], journal_hash=item["entry_hash"])
+
+    def _start_foreground_client(self):
+        client = PyannoteForegroundClient(
+            self.foreground_worker_command, self.foreground_model_dir, self.foreground_cancel)
+        if self.foreground_cancel.is_set():
+            client.close()
+        else:
+            self.foreground_client = client
+
+    def _run_foreground_review(self, pcm, start):
+        if self.foreground_client is None:
+            raise RuntimeError('FOREGROUND_MODEL_NOT_READY')
+        return self.foreground_client.review(pcm, start)
 
     def _nemo_poll(self, finish=False):
         old = self.nemo.next_frame
@@ -402,6 +455,9 @@ class LiveSession:
             self._revise_speakers()
         while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
             self.frames.popleft()
+        if getattr(self, 'foreground_enabled', False):
+            self._poll_foreground_review()
+            self._try_deferred_foreground_review()
 
     def _write_shadow_run(self, run):
         pending = self.turn_shadow_pending
@@ -627,6 +683,154 @@ class LiveSession:
         if direct_tokens is not None:
             self._poll_span_review()
 
+    def _schedule_foreground_review(self, parts, runs, *, window=None, retry=False):
+        if not getattr(self, 'foreground_enabled', False):
+            return
+        candidates = [(part['segment_id'], span) for part in parts
+                      for span in part.get('speaker_spans', [])
+                      if span['speaker_status'] in ('overlap', 'unknown')]
+        if not any(span['speaker_status'] == 'overlap' for _, span in candidates):
+            return
+        def record(decision, **detail):
+            for segment_id, span in candidates:
+                self._foreground_log({'stage': 'schedule', 'decision': decision,
+                    'segment_id': segment_id,
+                    'start_ms': span['canonical_sample_start'] // 16,
+                    'end_ms': span['canonical_sample_end'] // 16,
+                    'initial_status': span['speaker_status'], **detail})
+        if self.foreground_job is not None:
+            self.foreground_metrics['skipped_busy'] += 1
+            record('skipped_busy')
+            return
+        end = (window[1] if window else max(part['canonical_sample_end'] for part in parts))
+        start = (window[0] if window else end - 10 * 16000)
+        if start < self.pcm.start or end > self.pcm.end:
+            self.foreground_metrics['skipped_pcm'] += 1
+            record('skipped_pcm', available_start_ms=self.pcm.start // 16,
+                   available_end_ms=self.pcm.end // 16)
+            return
+        bucket = end // (60 * 16000)
+        if self.foreground_buckets.get(bucket, 0) >= self.config.foreground_reviews_per_minute:
+            self.foreground_metrics['skipped_budget'] += 1
+            record('skipped_budget', bucket=bucket)
+            return
+        self.foreground_buckets[bucket] = self.foreground_buckets.get(bucket, 0) + 1
+        pcm = self.pcm.read(start, end).copy()
+        future = self.foreground_executor.submit(self._run_foreground_review, pcm, start)
+        self.foreground_job = {'future': future, 'parts': [dict(part) for part in parts],
+                               'runs': [dict(run) for run in runs],
+                               'queued_at': time.monotonic(), 'window_end': end,
+                               'retry': retry}
+        self.foreground_metrics['queued'] += 1
+        record('queued_retry' if retry else 'queued',
+               window_start_ms=start // 16, window_end_ms=end // 16)
+
+    def _try_deferred_foreground_review(self):
+        if self.foreground_job is not None or not self.foreground_deferred:
+            return
+        item = self.foreground_deferred[0]
+        if self.pcm.end < item['ready_sample']:
+            return
+        self.foreground_deferred.popleft()
+        self.foreground_deferred_keys.discard(item['key'])
+        end = item['ready_sample']
+        start = end - 8 * 16000
+        target = self.recent_segments.get(item['segment_id'])
+        if target is None or target['text_revision'] != item['text_revision']:
+            self._foreground_log({'stage': 'retry', 'decision': 'stale_source',
+                'segment_id': item['segment_id'], 'start_ms': item['start_ms'], 'end_ms': item['end_ms']})
+            return
+        runs = list(self.turn_recent_runs) + self.turn_tracker.snapshot()
+        self._schedule_foreground_review([target], runs, window=(start, end), retry=True)
+
+    def _foreground_log(self, value):
+        # Private, content-free diagnostics. Never include PCM, transcript text,
+        # model probabilities or embeddings in this file.
+        if self.foreground_diagnostics is not None:
+            self.foreground_diagnostics.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n')
+            self.foreground_diagnostics.flush()
+
+    def _poll_foreground_review(self, *, wait_seconds=0):
+        job = self.foreground_job
+        if job is None:
+            return
+        future = job['future']
+        if wait_seconds:
+            try:
+                future.result(timeout=wait_seconds)
+            except Exception:
+                pass
+        if not future.done():
+            return
+        self.foreground_job = None
+        self.foreground_metrics['review_ms'].append(
+            round((time.monotonic() - job['queued_at']) * 1000))
+        try:
+            observation = future.result()
+            self.foreground_metrics['reviewed'] += 1
+            edits = []
+            for original in job['parts']:
+                target = self.recent_segments.get(original['segment_id'])
+                if (target is None or target['text'] != original['text'] or
+                        target['text_revision'] != original['text_revision'] or
+                        not target.get('speaker_spans')):
+                    for span in original.get('speaker_spans', []):
+                        if span['speaker_status'] in ('overlap', 'unknown'):
+                            self._foreground_log({'stage': 'review', 'decision': 'stale_source',
+                                'segment_id': original['segment_id'],
+                                'start_ms': span['canonical_sample_start'] // 16,
+                                'end_ms': span['canonical_sample_end'] // 16})
+                    continue
+                diagnostics = []
+                proposed, changed = propose_foreground_spans(
+                    target['speaker_spans'], job['runs'], observation['exclusive'], diagnostics)
+                for item in diagnostics:
+                    self._foreground_log({'stage': 'review', 'segment_id': target['segment_id'], **item})
+                    if not job['retry'] and needs_right_context_retry(item, job['window_end'] // 16):
+                        key = (target['segment_id'], item['start_ms'], item['end_ms'])
+                        if key not in self.foreground_deferred_keys and len(self.foreground_deferred) < 16:
+                            self.foreground_deferred_keys.add(key)
+                            self.foreground_deferred.append({'key': key,
+                                'segment_id': target['segment_id'],
+                                'text_revision': target['text_revision'],
+                                'start_ms': item['start_ms'], 'end_ms': item['end_ms'],
+                                'ready_sample': item['end_ms'] * 16 + 2 * 16000})
+                            self._foreground_log({'stage': 'retry', 'decision': 'waiting_right_context',
+                                'segment_id': target['segment_id'], 'start_ms': item['start_ms'],
+                                'end_ms': item['end_ms'], 'ready_ms': item['end_ms'] + 2000})
+                if not changed:
+                    continue
+                edit = {'segment_id': target['segment_id'],
+                        'previous_revision': target['speaker_span_revision'],
+                        'revision': target['speaker_span_revision'] + 1,
+                        'base_text_revision': target['text_revision'],
+                        'base_text_sha256': text_hash(target['text']),
+                        'spans': proposed}
+                validate_span_edit(target, edit)
+                edits.append((target, edit, changed))
+            if not edits:
+                return
+            payload = {'schema_version': 'live.speaker_span_revision.v1',
+                'policy_id': self.config.foreground_review_policy,
+                'edits': [edit for _, edit, _ in edits]}
+            saved = self.journal.append('speaker_span_revision', payload)
+            for target, edit, changed in edits:
+                target['speaker_spans'] = edit['spans']
+                target['speaker_span_revision'] = edit['revision']
+                self.foreground_metrics['words_reassigned'] += changed
+            self._emit('speaker_span_revision', edits=payload['edits'],
+                       policy_id=payload['policy_id'],
+                       journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+        except Exception:
+            self.foreground_metrics['failed'] += 1
+            for original in job['parts']:
+                for span in original.get('speaker_spans', []):
+                    if span['speaker_status'] in ('overlap', 'unknown'):
+                        self._foreground_log({'stage': 'review', 'decision': 'worker_or_publication_failed',
+                            'segment_id': original['segment_id'],
+                            'start_ms': span['canonical_sample_start'] // 16,
+                            'end_ms': span['canonical_sample_end'] // 16})
+
     def _remember_timed_sources(self, segments, tokens, event_start):
         """Retain only bounded token-time metadata for a possible next-event turn."""
         if not tokens or not segments:
@@ -774,6 +978,7 @@ class LiveSession:
                        policy_id=payload['policy_id'],
                        journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
             self.span_metrics['published'] += 1
+            self._schedule_foreground_review(current, job['runs'])
         except Exception:
             self.span_metrics['alignment_failed'] += 1
 
@@ -1125,6 +1330,10 @@ class LiveSession:
         self.previous_span_segments = segments
         retain = (7 * 16000 if self.context_pending else
                   40000 if self.review_enabled else 8000)
+        if getattr(self, 'foreground_enabled', False):
+            # 8.5 s pre-roll + an 8 s active epoch stays below the existing
+            # 17 s hard cap while still covering any final 10 s review crop.
+            retain = max(retain, 136000)
         self.pcm.release_before(max(self.pcm.start, min(self.pcm.end, end - retain)))
 
     def _propose_nearline(self, segments, preview_text):
@@ -1352,8 +1561,12 @@ class LiveSession:
                     self.config.max_segment_ms * 16 and
                     end - self.last_segment['canonical_sample_end'] <= 8 * 16000):
                 reserve = self.last_segment['canonical_sample_end'] - 40000
+            foreground_keep = (self.pcm.end - 136000
+                               if getattr(self, 'foreground_enabled', False) else
+                               self.pcm.end - 2 * 16000)
             self.pcm.release_before(max(self.pcm.start,
-                min(self.pcm.end, reserve if reserve is not None else self.pcm.end - 2 * 16000)))
+                min(self.pcm.end, reserve if reserve is not None else foreground_keep,
+                    foreground_keep)))
             while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
                 self.frames.popleft()
 
@@ -1372,6 +1585,8 @@ class LiveSession:
             self._submit(self.active_start, self.pcm.end)
         self._nemo_poll(finish=True)
         self._poll_span_review(wait_seconds=8)
+        if getattr(self, 'foreground_enabled', False):
+            self._poll_foreground_review(wait_seconds=8)
         if getattr(self, 'turn_tracker', None):
             for run in self.turn_tracker.finish():
                 self._write_shadow_run(run)
@@ -1398,6 +1613,8 @@ class LiveSession:
             payload['nearline_metrics'] = self.review_metrics
         if getattr(self, 'strategy_version', None) == 8:
             payload['span_metrics'] = self.span_metrics
+        if getattr(self, 'foreground_enabled', False):
+            payload['foreground_metrics'] = self.foreground_metrics
         item = self.journal.append("stopped", payload)
         self._emit("stopped", reason_code=value["reason_code"],
                    captured_ms=self.clock.next_canonical // 16,
@@ -1405,6 +1622,7 @@ class LiveSession:
         return 0
 
     def close(self):
+        self.foreground_cancel.set()
         if self.review_executor:
             self.review_cancel.set()
             self.review_executor.shutdown(wait=False, cancel_futures=True)
@@ -1412,6 +1630,16 @@ class LiveSession:
             self.span_client.close()
         if self.span_executor:
             self.span_executor.shutdown(wait=False, cancel_futures=True)
+        if self.foreground_client:
+            self.foreground_client.close()
+        if self.foreground_diagnostics:
+            for item in self.foreground_deferred:
+                self._foreground_log({'stage': 'retry', 'decision': 'insufficient_right_context_at_stop',
+                    'segment_id': item['segment_id'], 'start_ms': item['start_ms'],
+                    'end_ms': item['end_ms']})
+            self.foreground_diagnostics.close()
+        if self.foreground_executor:
+            self.foreground_executor.shutdown(wait=True, cancel_futures=True)
         if self.journal:
             self.journal.close()
         if self.turn_shadow:

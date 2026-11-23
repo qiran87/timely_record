@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.live_algorithm import AlgorithmConfig, LiveB4Config, WholeSpanConfig
+from src.live_algorithm import AlgorithmConfig, LiveB4Config, LiveST1Config, WholeSpanConfig
 from src.live_journal import read_prefix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +71,55 @@ class LiveSessionIntegrationTests(unittest.TestCase):
             self.assertFalse(saved['damaged'])
             self.assertEqual(saved['entries'][0]['payload']['context_right_seconds'], 3)
             self.assertGreaterEqual(saved['entries'][-1]['payload']['nearline_metrics']['context_windows'], 1)
+
+    @unittest.skipUnless((ROOT / 'runs/probes/chinese_12s.wav').is_file(),
+                         'local speech fixture unavailable')
+    def test_st1_real_speech_writes_acoustic_turn_timeline(self):
+        with tempfile.TemporaryDirectory(prefix='timely-live-st1-') as directory:
+            data = Path(directory)
+            job, run, session = (str(uuid.uuid4()) for _ in range(3))
+            runtime = data / 'runtime.json'
+            runtime.write_text(json.dumps({'schema_version': 'runtime_manifest.v2',
+                'protocol_major': 1, 'managed_data_root': str(data), 'model_root': str(BASE),
+                'speaker_runner_command': [str(SPEAKER)],
+                'llama_path': str(ROOT / 'deps_store/build/llama/bin/llama-completion')}))
+            request = data / 'request.json'
+            request.write_text(json.dumps({'schema_version': 'live.session.request.v7',
+                'job_id': job, 'run_id': run, 'session_id': session,
+                'capture_index': 1, 'managed_data_root': str(data),
+                'remaining_capture_ms': 20000, 'asr_strategy_id': 'ST1',
+                'algorithm_config_sha256': LiveST1Config().digest(),
+                'preview_model_root': str(PREVIEW), 'context_right_seconds': 2,
+                'right_context_frames': 1}))
+            with wave.open(str(ROOT / 'runs/probes/chinese_12s.wav')) as source:
+                pcm = np.frombuffer(source.readframes(source.getnframes()),
+                                    dtype='<i2').astype('<f4') / 32768
+            packets = []
+            for seq, start in enumerate(range(0, len(pcm), 1600)):
+                chunk = pcm[start:start + 1600]
+                payload = struct.pack('<16sQQIBBI', uuid.UUID(session).bytes,
+                    seq, start, 16000, 1, 1, len(chunk)) + chunk.astype('<f4').tobytes()
+                packets.append(frame(2, payload))
+            result = subprocess.run([str(ROOT / '.venv-demo/bin/python'),
+                str(ROOT / 'src/timely_record.py'), '--live-session', '--request-file', str(request),
+                '--runtime-manifest', str(runtime)],
+                input=frame(1, json.dumps({'session_id': session}).encode()) + b''.join(packets) +
+                      frame(3, json.dumps({'session_id': session,
+                                           'reason_code': 'USER_FINISHED'}).encode()),
+                capture_output=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(events[0]['asr_strategy_id'], 'ST1')
+            self.assertTrue(any(item['kind'] == 'final' for item in events))
+            self.assertEqual(events[-1]['kind'], 'stopped')
+            run_dir = data / 'runs' / job / run
+            journal = read_prefix(run_dir / 'live_transcript.journal.v2.jsonl')
+            self.assertFalse(journal['damaged'])
+            self.assertEqual(journal['entries'][0]['payload']['asr_strategy_id'], 'ST1')
+            shadow = [json.loads(line) for line in
+                      (run_dir / 'speaker_turn_shadow.v1.jsonl').read_text().splitlines()]
+            self.assertTrue(any(item['kind'] == 'run' for item in shadow))
+            self.assertEqual(shadow[-1]['kind'], 'summary')
 
     @unittest.skipUnless(QWEN06.is_dir() and (ROOT / 'runs/probes/chinese_12s.wav').is_file(),
                          'local candidate and speech fixture unavailable')
