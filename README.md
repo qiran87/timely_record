@@ -76,7 +76,7 @@ node ../private_planning/experiments/217s_stream_vs_file_20261113/run_live_217.m
 
 实时转写的独立算法探针及人工标注评估命令见[实验说明](docs/live_algorithm_probe.md)。核心另有生产协议入口 `--live-session --request-file <绝对路径> --runtime-manifest <绝对路径>` 和 `--finalize-live-task --request-file <绝对路径> --runtime-manifest <绝对路径>`；两者要求 `runtime_manifest.v2` 固定受管数据根，前者通过 stdin 接收内存 PCM、stdout 发送事件，后者只读取已核验文字日志。麦克风权限、任务数据库和界面由桌面应用负责；核心仍可用 `./.venv-demo/bin/python -m unittest discover -s tests -v` 独立验证。内部联调通过不代表模型效果或公开分发已获验收。
 
-应用源码开发联调模式和 2026-11-22 Intel Mac 内测 DMG 均默认 `live.session.request.v8`／`ST2`＋`pyannote_word_owner_v2` 前景字词归属复核；2026-11-18 的旧 DMG 仍使用 `live.session.request.v2`／`B2`。两者都使用 Paraformer 预览与 SenseVoice 正式稿、8 秒硬切与跨帧尾片重喂。停顿提前切段因完整链路退化已撤回。请求可选 `hotword_corrections: [{"wrong":"误写词","right":"正确词"}]`（最多32条）；仅对明确列出的完整误写做精确替换，先保存`raw_asr_text`，再追加`live.text_revision.v1`，不自动猜测同音词。该列表由应用开始前采集，暂停续录沿用任务原规则；旧B1历史任务不变。此能力及连续修订日志读回修复已进入 2026-11-18 Intel Mac 内测 DMG，构建哈希与验证范围见[策略优化清单](docs/strategy_optimization_register.md)。切点配对实验与结果见[本轮记录](../private_planning/docs/live_meeting_semantics_algorithm_optimization_20261115.md#69-b2-本轮决策停顿切段试验回退显式术语误写落地2026-11-18)。
+应用源码开发联调模式默认 `live.session.request.v8`／`ST2`＋前景复核＋L48 短重叠重听＋L49 后继回看；Intel Mac 内测 DMG 的确切版本以策略清单 L50 验收为准；2026-11-18 的旧 DMG 仍使用 `live.session.request.v2`／`B2`。两者都使用 Paraformer 预览与 SenseVoice 正式稿、8 秒硬切与跨帧尾片重喂。停顿提前切段因完整链路退化已撤回。请求可选 `hotword_corrections: [{"wrong":"误写词","right":"正确词"}]`（最多32条）；仅对明确列出的完整误写做精确替换，先保存`raw_asr_text`，再追加`live.text_revision.v1`，不自动猜测同音词。该列表由应用开始前采集，暂停续录沿用任务原规则；旧B1历史任务不变。此能力及连续修订日志读回修复已进入 2026-11-18 Intel Mac 内测 DMG，构建哈希与验证范围见[策略优化清单](docs/strategy_optimization_register.md)。切点配对实验与结果见[本轮记录](../private_planning/docs/live_meeting_semantics_algorithm_optimization_20261115.md#69-b2-本轮决策停顿切段试验回退显式术语误写落地2026-11-18)。
 
 ### 实时双模型候选与回放（B3 开发试验）
 
@@ -124,7 +124,9 @@ B6 是核心显式实验请求，应用源码及 2026-11-22 Intel Mac 内测包�
 
 `ST1` 对 Nemotron 连续人物活动维护近期稳定、换人待确认、未知和重叠状态，最多回看 2.5 秒；只写不含声纹概率的影子摘要。`ST2` 在此基础上读取正式 SenseVoice 同次解码的 token 时间戳，将有声学证据的字词归给人物；证据不足时保留待核对。混合人物来源段也可直接复用该次 ASR 时间戳；短暂未知字词只有受到同人物两侧声学支持、且没有竞争人物或重叠时才回填。后续帧可对来源段尾部做一次只允许未知字词变为已确认人物的复核。一次 `speaker_span_revision` 原子修订最多两条来源段；后来的文字修订使旧字节偏移失效，在原音仍可用时重新对齐，否则保留文字未变部分的原归属。若首尾新增的 1～2 个实质字符恰好对应旧字词时间戳之外 80～400 ms 的空隙，且留存人物声学摘要完整支持同一人、无竞争或重叠，才把新增文字归给该人；其余新增文字仍待核对。仅当时间戳与文字无法完整对应、原音仍在 8 秒缓存内且对齐服务已经就绪，才尝试本机 Qwen 对齐后备；ST2 默认不为此冷启动模型。ST2 继承 ST1 的近期换人状态，使用 v3 journal 和结果合同，旧 v1/v2 仍可读。VibeVoice 1.5B 已判定效果和延迟不达标、暂不上线，保留为[独立实验](docs/vibevoice_candidate_execution.md)，不改变这条源码基线。
 
-旧显式变体的配置哈希分别用 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy ST1` 和 `--live-config-strategy ST2` 查询；无策略参数的 `--live-config-json` 返回源码默认 ST2＋前景复核。桌面应用源码模式及 2026-11-22 Intel Mac 内测包也默认选择它；旧 B2 包不随源码自动升级。217 秒开发录音仅证明了合同与局部人物细分，独立人物真值和真人麦克风延迟仍未验收。
+旧显式变体的配置哈希分别用 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy ST1` 和 `--live-config-strategy ST2` 查询；无策略参数的 `--live-config-json` 返回源码默认 ST2＋前景复核＋L48＋L49；`--live-config-strategy ST2 --live-config-foreground-review` 返回同一配置。旧显式 ST2 配置和旧 B2 包不随源码自动升级。217 秒开发录音仅证明了合同与局部人物细分，独立人物真值和真人麦克风延迟仍未验收。
+
+L50 内部默认配置继承 L48 的双侧声学字词分界和有预算的 Qwen3-ASR-0.6B INT8 原音重听，以及 L49 的下一声源确认后句内人物回看。Qwen 权重从 `config/live_final_asr_candidates.v1.json` 固定哈希核验；源码从本机候选目录读取，应用内测包从应用数据根 `models/live-overlap/qwen3-asr-0.6b-int8/` 读取。模型文件缺失或哈希不符时在开麦前失败，旧 run 不会被重新计算。L48/L49 原始实验、成本和独立会议验收边界见[策略优化清单](docs/strategy_optimization_register.md)。
 
 ST2 的 **前景字词归属复核** 在 v8 请求中传 `foreground_review_policy: "pyannote_word_owner_v2"`，可使用 `./.venv-demo/bin/python src/timely_record.py --live-config-json --live-config-strategy ST2 --live-config-foreground-review` 查询同一配置哈希。运行时清单必须显式提供本机离线 `foreground_worker_command`（源码模式为锁定的桌面 Python 与 `live_foreground_worker.py`，内测包为冻结前景进程）和 `foreground_model_dir`（本地 Community-1 模型目录）；缺失时拒绝启用，不会联网下载或回退到其他模型。工作进程在开始录音前预热，仅对有预算的 ST2 重叠字词使用近 10 秒原音窗；不超过 600 ms 的重叠字词靠窗口末端且缺右侧支持时，至多等 2 秒后以有界 8 秒窗口重试一次，仍计入每分钟最多 3 窗的预算。pyannote 单人主讲视图须覆盖目标字词至少 80%，并与 ASR 时间戳、Nemotron 在字词两侧各至少 160 ms 的同一确定人物证据相符。该人物在邻近干净音频中须累计得到至少 1200 ms 支持且胜过竞争人物至少 3 倍。短附和附近有竞争人物、或 span 内已有确定归属时保持待核对；已确定人物、正文文字和原始声学重叠时间轴不被覆盖。模型失败或超时则保留旧稿。旧版 5% 独说占比分支已移除；本策略不根据音量或远近删除背景人声。运行目录新增私有 `foreground_review_diagnostics.v1.jsonl`：逐候选记录调度、窗口时间、左右确定人物支持时长及弃权原因，不存原音、转写文字、声纹向量或概率。该策略已进入核心与应用源码开发联调默认链路，以及 2026-11-22 Intel Mac 内测冻结引擎／DMG；质量、延迟和安装包证据见策略优化清单 L30／L32／L35。
 
@@ -149,7 +151,7 @@ deps_store/host-tools/bin/cmake --build deps_store/build/llama --target llama-co
 ./setup.sh
 ```
 
-`config/models.lock.json` 固定每个配置的阶段适配器与模型路径。新增权重时新建配置 ID、指向独立模型目录；运行 manifest 保存实际模型及运行器哈希。文件链路适配器支持 Whisper.cpp、SenseVoice ONNX、FireRed CTC ONNX、Qwen3-ASR、Qwen 强制对齐、Sherpa/pyannote 说话人分离和 llama.cpp 纪要；B3 实时候选另支持 FireRed AED 完整版与 Qwen3-ASR-0.6B ONNX，仍未进入应用模型包。`desktop-qwen-v1` 的 1.7B 适配器已实现，但因本机短音频推理超时而保持禁用。
+`config/models.lock.json` 固定每个配置的阶段适配器与模型路径。新增权重时新建配置 ID、指向独立模型目录；运行 manifest 保存实际模型及运行器哈希。文件链路适配器支持 Whisper.cpp、SenseVoice ONNX、FireRed CTC ONNX、Qwen3-ASR、Qwen 强制对齐、Sherpa/pyannote 说话人分离和 llama.cpp 纪要；B3 实时候选另支持 FireRed AED 完整版与 Qwen3-ASR-0.6B ONNX；后者同时被 L48 作为有预算的局部重听使用，须按独立资产锁核验，不属于文件导入五组件包，也不随 DMG 分发。`desktop-qwen-v1` 的 1.7B 适配器已实现，但因本机短音频推理超时而保持禁用。
 
 ## 验证与评测
 

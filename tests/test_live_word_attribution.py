@@ -7,10 +7,67 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from live_word_attribution import (align_text_bytes, attribute_words,
     split_source_spans, validate_span_edit, rebase_edge_spans,
     rebase_edge_spans_with_tokens, refine_unknown_spans,
-    recover_rebased_edge_acoustic, is_monotonic_speaker_refinement)
+    recover_rebased_edge_acoustic, is_monotonic_speaker_refinement,
+    refine_bilateral_overlap_seams)
 
 
 class AttributionTests(unittest.TestCase):
+    def test_bilateral_overlap_requires_acoustic_anchors_and_unique_seam(self):
+        # Generic repeated phrase: the first copy finishes with A while B
+        # begins speaking; the second copy ends in a confirmed B token.
+        text = '甲乙丙甲乙丙'
+        states = [('assigned', 'speaker_1'), ('assigned', 'speaker_1'),
+                  ('unknown', None), ('overlap', None), ('unknown', None),
+                  ('assigned', 'speaker_2')]
+        spans = []
+        for i, (state, owner) in enumerate(states):
+            spans.append({'char_byte_start': i*3, 'char_byte_end': (i+1)*3,
+                          'canonical_sample_start': i*100*16,
+                          'canonical_sample_end': (i+1)*100*16,
+                          'speaker_status': state,
+                          'speaker_ids': [owner] if owner else [],
+                          'time_evidence': 'aligned_acoustic' if owner or state == 'overlap' else 'abstained'})
+        runs = [dict(sample_start=a*16, sample_end=b*16,
+                     speaker_status=status, speaker_ids=[owner] if owner else [],
+                     evidence_complete=True)
+                for a,b,status,owner in ((0,250,'assigned','speaker_1'),
+                                         (250,500,'overlap',None),
+                                         (500,750,'assigned','speaker_2'))]
+        result, count = refine_bilateral_overlap_seams(text, spans, runs)
+        self.assertEqual(count, 3)
+        self.assertEqual([s['speaker_ids'] for s in result],
+                         [['speaker_1']]*3 + [['speaker_2']]*3)
+        no_overlap = [run for run in runs if run['speaker_status'] != 'overlap']
+        self.assertEqual(refine_bilateral_overlap_seams(text, spans, no_overlap)[1], 0)
+        self.assertEqual(refine_bilateral_overlap_seams(text, spans, runs, (9,))[1], 0)
+        same_owner = [dict(span) for span in spans]
+        same_owner[-1]['speaker_ids'] = ['speaker_1']
+        self.assertEqual(refine_bilateral_overlap_seams(text, same_owner, runs)[1], 0)
+
+    def test_punctuation_seam_splits_a_mixed_word_without_changing_bytes(self):
+        text = '甲乙，丙丁'
+        spans = [
+            {'char_byte_start': a, 'char_byte_end': b,
+             'canonical_sample_start': start*16, 'canonical_sample_end': end*16,
+             'speaker_status': status, 'speaker_ids': ids,
+             'time_evidence': 'aligned_acoustic' if ids or status == 'overlap' else 'abstained'}
+            for a,b,start,end,status,ids in (
+                (0,3,0,100,'assigned',['speaker_1']),
+                (3,9,100,300,'overlap',[]),
+                (9,12,300,400,'unknown',[]),
+                (12,15,400,500,'assigned',['speaker_2']))]
+        runs = [dict(sample_start=a*16, sample_end=b*16,
+                     speaker_status=status, speaker_ids=ids, evidence_complete=True)
+                for a,b,status,ids in ((0,200,'assigned',['speaker_1']),
+                                       (200,400,'overlap',[]),
+                                       (400,700,'assigned',['speaker_2']))]
+        result, count = refine_bilateral_overlap_seams(text, spans, runs)
+        self.assertEqual(count, 2)
+        self.assertEqual([s['speaker_ids'] for s in result],
+                         [['speaker_1'], ['speaker_1'], ['speaker_2'], ['speaker_2']])
+        self.assertEqual(b''.join(text.encode()[s['char_byte_start']:s['char_byte_end']]
+                                  for s in result), text.encode())
+
     def test_utf8_punctuation_and_ambiguous_boundary_preserve_text(self):
         text = '甲乙丙，丁戊己。'
         tokens = [{'text': char, 'sample_start': i*1600, 'sample_end': (i+1)*1600}

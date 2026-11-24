@@ -22,6 +22,7 @@ import numpy as np
 
 from live_algorithm import (AlgorithmConfig, LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config,
                                 LiveST1Config, LiveST2Config, LiveST2ForegroundConfig,
+                                LiveST2OverlapConfig, LiveST2SuccessorConfig,
                                 WholeSpanConfig, CanonicalFrameClock, LiveOverloaded,
                                 PcmWindow, bounded_quiet_cut, confirmed_early_speaker_turn,
                                 confirmed_group, speaker_evidence,
@@ -38,12 +39,15 @@ from live_nemotron import LiveNemotron
 from live_speaker_turn import SpeakerTurnTracker, TurnPolicy
 from live_aligner_client import LiveAlignerClient, LiveAlignerError
 from live_word_attribution import (align_text_bytes, attribute_words, split_source_spans,
+                                  refine_bilateral_overlap_seams,
                                   validate_span_edit, rebase_edge_spans,
                                   rebase_edge_spans_with_tokens,
                                   recover_rebased_edge_acoustic,
                                   is_monotonic_speaker_refinement, refine_unknown_spans)
 from live_foreground_review import (PyannoteForegroundClient, needs_right_context_retry,
                                     propose_foreground_spans)
+from live_overlap_text_review import propose_clean_word_substitutions
+from live_successor_tail_review import propose_successor_tail_spans
 
 MAGIC = b"TRL1"
 HEADER = struct.Struct("<4sBBHI")
@@ -166,10 +170,28 @@ class LiveSession:
         self.run = safe_run_path(Path(request["managed_data_root"]), request["job_id"], request["run_id"])
         self.foreground_enabled = (self.strategy_version == 8 and
             request.get('foreground_review_policy') == 'pyannote_word_owner_v2')
+        self.overlap_turn_enabled = (self.foreground_enabled and
+            request.get('overlap_turn_refinement_policy') ==
+            'bounded_bilateral_lexical_seam_v1')
+        self.successor_tail_enabled = (self.overlap_turn_enabled and
+            request.get('successor_tail_review_policy') ==
+            'bounded_successor_posterior_tail_v1')
+        if (request.get('successor_tail_review_policy') is not None and
+                not self.successor_tail_enabled):
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+        if (request.get('overlap_turn_refinement_policy') is not None and
+                not self.overlap_turn_enabled):
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+        if (request.get('overlap_text_review_policy') is not None and
+                (not self.overlap_turn_enabled or request['overlap_text_review_policy'] !=
+                 'dual_redecode_clean_word_v1')):
+            raise LiveSessionError('LIVE_PROTOCOL_INVALID')
         if (request.get('foreground_review_policy') is not None and
                 not self.foreground_enabled):
             raise LiveSessionError('LIVE_PROTOCOL_INVALID')
-        self.config = (replace(LiveST2ForegroundConfig() if self.foreground_enabled else LiveST2Config(),
+        self.config = (replace(LiveST2SuccessorConfig() if self.successor_tail_enabled else
+                               LiveST2OverlapConfig() if self.overlap_turn_enabled else
+                               LiveST2ForegroundConfig() if self.foreground_enabled else LiveST2Config(),
                                right_context_frames=request.get('right_context_frames', 1))
                        if self.strategy_version == 8 else
                        replace(LiveST1Config(), right_context_frames=request.get('right_context_frames', 1))
@@ -238,6 +260,28 @@ class LiveSession:
         else:
             asr = model / "asr-sensevoice/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
             self.final_asr = SenseVoiceFinal(asr / "model.int8.onnx", asr / "tokens.txt", threads)
+        self.overlap_asr = None
+        self.overlap_executor = None
+        self.overlap_job = None
+        self.overlap_text_buckets = {}
+        self.overlap_text_metrics = {'reviewed': 0, 'revised': 0, 'decode_ms': 0,
+                                     'skipped_budget': 0, 'skipped_busy': 0,
+                                     'skipped_stale': 0, 'failed': 0, 'reviews': []}
+        self.successor_tail_metrics = {'eligible_pairs': 0, 'revised': 0,
+                                       'abstained': 0}
+        if self.overlap_turn_enabled:
+            candidate = Path(runtime.get('overlap_asr_model_dir', ''))
+            if not candidate.is_absolute() or not candidate.is_dir():
+                raise LiveSessionError('MODEL_NOT_READY')
+            try:
+                self.overlap_asr_asset_lock_sha256 = verify_candidate_assets(
+                    'qwen3-asr-0.6b-int8', candidate)
+                self.overlap_asr = OfflineFinalASR('qwen3-asr-0.6b-int8', candidate,
+                                                    threads=threads, max_seconds=8)
+                self.overlap_executor = ThreadPoolExecutor(max_workers=1,
+                    thread_name_prefix='live-overlap-asr')
+            except LocalASRError as error:
+                raise LiveSessionError('MODEL_NOT_READY') from error
         self.preview = ParaformerPreview(preview_dir, threads)
         self.nemo = LiveNemotron(nemo_library(runtime), model / "speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
                                  right_context_frames=self.config.right_context_frames if self.strategy_version in (7, 8) else None)
@@ -838,12 +882,14 @@ class LiveSession:
         absolute = [{**token, 'sample_start': token['sample_start'] + event_start,
                      'sample_end': token['sample_end'] + event_start} for token in tokens]
         try:
-            mapped = align_text_bytes(''.join(part['raw_asr_text'] for part in segments), absolute)
+            mapped = align_text_bytes(''.join(part['text'] if getattr(self, 'overlap_turn_enabled', False) else
+                                             part['raw_asr_text'] for part in segments), absolute)
         except ValueError:
             return
         offset = 0
         for part in segments:
-            length = len(part['raw_asr_text'].encode('utf-8'))
+            length = len((part['text'] if getattr(self, 'overlap_turn_enabled', False) else
+                          part['raw_asr_text']).encode('utf-8'))
             members = [token for token, mapping in zip(absolute, mapped)
                        if offset <= mapping['char_byte_start'] and
                        mapping['char_byte_end'] <= offset + length]
@@ -940,6 +986,9 @@ class LiveSession:
                 group_short_asr_tokens=job['asr_timestamps'],
                 source_byte_boundaries=tuple(source_boundaries),
                 same_speaker_bridge_ms=self.config.same_speaker_bridge_ms)
+            if getattr(self, 'overlap_turn_enabled', False):
+                attributed, _ = refine_bilateral_overlap_seams(
+                    job['text'], attributed, job['runs'], tuple(source_boundaries))
             split = split_source_spans(job['segments'], attributed)
             if job['refine_only'] and any(
                     not target.get('speaker_spans') or
@@ -1188,6 +1237,191 @@ class LiveSession:
             self.review_metrics['context_unknown_speaker_locks'] += 1
         self.review_metrics['text_revisions'] += len(edits)
 
+    def _review_overlap_text(self, segments, asr_tokens, start, end):
+        """Schedule bounded secondary ASR without pausing microphone processing."""
+        if (not self.overlap_turn_enabled or self.overlap_asr is None or
+                len(segments) != 1 or not asr_tokens or
+                segments[0]['speaker_status'] != 'overlap' or
+                segments[0]['text'] != segments[0]['raw_asr_text']):
+            return asr_tokens
+        if self.overlap_job is not None:
+            self.overlap_text_metrics['skipped_busy'] += 1
+            return asr_tokens
+        # The word-owner tracker may not have sealed a recent overlap when the
+        # source ASR finishes. The frame evidence that marked the source mixed
+        # is already available, so use it only to choose a review crop.
+        step = round(self.nemo.frame_seconds * 16000)
+        eligible = []
+        for frame_index, probabilities in self.frames:
+            sample = frame_index * step
+            if not start <= sample < end-1500*16:
+                continue
+            if sum(value >= self.config.speaker_on for value in probabilities) < 2:
+                continue
+            if eligible and eligible[-1]['sample_end'] == sample:
+                eligible[-1]['sample_end'] = sample+step
+            else:
+                eligible.append({'sample_start': sample, 'sample_end': sample+step})
+        eligible = [run for run in eligible
+                    if run['sample_end']-run['sample_start'] >= 160*16 and
+                    run['sample_end'] <= end-1500*16]
+        if not eligible:
+            return asr_tokens
+        turn = eligible[-1]
+        focus_start = max(start, turn['sample_start']-600*16)
+        focus_end = min(end, turn['sample_end']+1600*16)
+        if not (focus_end-focus_start >= 16000 and
+                start >= self.pcm.start and end <= self.pcm.end):
+            return asr_tokens
+        bucket = start // (60*16000)
+        if self.overlap_text_buckets.get(bucket, 0) >= self.config.overlap_text_reviews_per_minute:
+            self.overlap_text_metrics['skipped_budget'] += 1
+            return asr_tokens
+        self.overlap_text_buckets[bucket] = self.overlap_text_buckets.get(bucket, 0) + 1
+        full_pcm = self.pcm.read(start, end).copy()
+        focus_pcm = self.pcm.read(focus_start, focus_end).copy()
+        future = self.overlap_executor.submit(self._run_overlap_redecode,
+                                              full_pcm, focus_pcm)
+        self.overlap_job = {
+            'future': future, 'segment_id': segments[0]['segment_id'],
+            'source_text': segments[0]['text'],
+            'text_revision': segments[0]['text_revision'],
+            'tokens': [{**token, 'sample_start': token['sample_start']+start,
+                        'sample_end': token['sample_end']+start} for token in asr_tokens],
+            'focus_start_ms': focus_start//16, 'focus_end_ms': focus_end//16}
+        return asr_tokens
+
+    def _run_overlap_redecode(self, full_pcm, focus_pcm):
+        return (self.overlap_asr.decode_result(full_pcm),
+                self.overlap_asr.decode_result(focus_pcm))
+
+    def _poll_overlap_text(self, *, wait_seconds=0):
+        job = self.overlap_job
+        if job is None:
+            return
+        future = job['future']
+        if wait_seconds:
+            try:
+                future.result(timeout=wait_seconds)
+            except Exception:
+                pass
+        if not future.done():
+            return
+        # Keep the result until acoustic and foreground span jobs finish. A
+        # same-length correction can then rebase their exact byte ranges.
+        target = self.recent_segments.get(job['segment_id'])
+        if (target is not None and target.get('speaker_spans') is None and
+                self.span_job is not None):
+            return
+        if (self.foreground_job is not None and
+                any(part['segment_id'] == job['segment_id']
+                    for part in self.foreground_job['parts'])):
+            return
+        self.overlap_job = None
+        try:
+            full, focus = future.result()
+            self.overlap_text_metrics['reviewed'] += 1
+            self.overlap_text_metrics['decode_ms'] += full['decode_ms'] + focus['decode_ms']
+            if (target is None or target['text'] != job['source_text'] or
+                    target['text_revision'] != job['text_revision'] or
+                    target.get('speaker_spans') is None):
+                self.overlap_text_metrics['skipped_stale'] += 1
+                return
+            ordered = sorted(list(self.turn_recent_runs) + self.turn_tracker.snapshot(),
+                             key=lambda run: run['sample_start'])
+            revised, revised_tokens, audit = propose_clean_word_substitutions(
+                target['text'], job['tokens'], ordered, full['text'], focus['text'])
+            self.overlap_text_metrics['reviews'].append({
+                'segment_id': job['segment_id'],
+                'focus_start_ms': job['focus_start_ms'],
+                'focus_end_ms': job['focus_end_ms'],
+                'full_decode': full['text'], 'focus_decode': focus['text'],
+                'proposed_edits': audit})
+            if not audit:
+                return
+            if len(revised.encode('utf-8')) != len(target['text'].encode('utf-8')):
+                raise ValueError('OVERLAP_TEXT_LENGTH_CHANGED')
+            edit = {'segment_id': target['segment_id'],
+                    'previous_revision': target['text_revision'],
+                    'revision': target['text_revision']+1,
+                    'before_sha256': text_hash(target['text']), 'text': revised}
+            payload = {'schema_version': 'live.text_revision.v1', 'edits': [edit],
+                       'evidence_kind': 'independent_audio_redecode_agreement',
+                       'policy_id': self.config.overlap_text_review_policy,
+                       'candidate_model_lock_sha256': self.overlap_asr_asset_lock_sha256}
+            # The old text and new text have identical UTF-8 byte positions.
+            # Restore the already verified acoustic spans as a new revision;
+            # otherwise journal replay would correctly invalidate them.
+            span_edit = {'segment_id': target['segment_id'],
+                         'previous_revision': target['speaker_span_revision'],
+                         'revision': target['speaker_span_revision']+1,
+                         'base_text_revision': edit['revision'],
+                         'base_text_sha256': text_hash(revised),
+                         'spans': [span.copy() for span in target['speaker_spans']]}
+            validate_span_edit({**target, 'text': revised,
+                                'text_revision': edit['revision']}, span_edit)
+            saved = self.journal.append('text_revision', payload)
+            target['text'], target['text_revision'] = revised, edit['revision']
+            self._emit('text_revision', edits=[edit],
+                       evidence_kind=payload['evidence_kind'], policy_id=payload['policy_id'],
+                       journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+            span_payload = {'schema_version': 'live.speaker_span_revision.v1',
+                            'policy_id': self.config.overlap_text_review_policy + '_same_byte_rebase',
+                            'edits': [span_edit]}
+            saved_span = self.journal.append('speaker_span_revision', span_payload)
+            target['speaker_span_revision'] = span_edit['revision']
+            self._emit('speaker_span_revision', edits=[span_edit],
+                       policy_id=span_payload['policy_id'],
+                       journal_seq=saved_span['seq'], journal_hash=saved_span['entry_hash'])
+            self.timed_source_tokens[target['segment_id']] = revised_tokens
+            self.span_text_by_source[target['segment_id']] = revised
+            self.overlap_text_metrics['revised'] += len(audit)
+        except (LocalASRError, ValueError, RuntimeError, OSError):
+            self.overlap_text_metrics['failed'] += 1
+
+    def _review_successor_tail(self, segments):
+        """Revisit one prior source after the following voice is confirmed."""
+        if (not self.successor_tail_enabled or len(self.previous_span_segments) != 1 or
+                len(segments) != 1):
+            return
+        prior, successor = self.previous_span_segments[0], segments[0]
+        target = self.recent_segments.get(prior['segment_id'])
+        if (target is None or target.get('speaker_spans') or
+                target.get('text') != target.get('raw_asr_text') or
+                prior['canonical_sample_end'] != successor['canonical_sample_start'] or
+                prior['speaker_status'] != 'assigned' or
+                successor['speaker_status'] != 'assigned' or
+                len(prior['speaker_ids']) != 1 or len(successor['speaker_ids']) != 1 or
+                prior['speaker_ids'] == successor['speaker_ids']):
+            return
+        tokens = self.timed_source_tokens.get(prior['segment_id'])
+        if not tokens:
+            return
+        self.successor_tail_metrics['eligible_pairs'] += 1
+        proposed = propose_successor_tail_spans(
+            target['text'], tokens, list(self.frames), self.nemo.frame_seconds,
+            prior['canonical_sample_start'], prior['canonical_sample_end'],
+            successor['canonical_sample_end'], prior['speaker_ids'][0],
+            successor['speaker_ids'][0], tuple(self.evidence_gaps))
+        if proposed is None:
+            self.successor_tail_metrics['abstained'] += 1
+            return
+        edit = {'segment_id': target['segment_id'],
+                'previous_revision': target.get('speaker_span_revision', 0),
+                'revision': target.get('speaker_span_revision', 0) + 1,
+                'base_text_revision': target['text_revision'],
+                'base_text_sha256': text_hash(target['text']), 'spans': proposed}
+        validate_span_edit(target, edit)
+        payload = {'schema_version': 'live.speaker_span_revision.v1',
+                   'policy_id': self.config.successor_tail_review_policy,
+                   'edits': [edit]}
+        saved = self.journal.append('speaker_span_revision', payload)
+        target['speaker_spans'] = proposed
+        target['speaker_span_revision'] = edit['revision']
+        self.successor_tail_metrics['revised'] += 1
+        self._emit('speaker_span_revision', edits=[edit], policy_id=payload['policy_id'],
+                   journal_seq=saved['seq'], journal_hash=saved['entry_hash'])
+
     def _submit(self, start, end):
         start = max(start, self.committed_end)
         if end <= start:
@@ -1272,6 +1506,8 @@ class LiveSession:
                     segment['text_revision'] = 0
                     self.recent_segments[segment['segment_id']] = segment
                 self._commit_hotwords(segments)
+            if self.overlap_turn_enabled:
+                asr_tokens = self._review_overlap_text(segments, asr_tokens, start, end)
             if self.strategy_version == 8:
                 self._remember_timed_sources(segments, asr_tokens, start)
             for segment in segments:
@@ -1307,6 +1543,8 @@ class LiveSession:
                     self.context_pending = {'seam': end,
                                             'left_id': segments[-1]['segment_id'], 'windows': {}}
         self._schedule_span_review(segments, start, end, asr_tokens)
+        if self.successor_tail_enabled:
+            self._review_successor_tail(segments)
         if self.strategy_version == 8:
             for part in segments:
                 spans = part.get('speaker_spans') or []
@@ -1491,6 +1729,8 @@ class LiveSession:
 
     def audio(self, payload):
         self._poll_span_review()
+        if getattr(self, 'overlap_turn_enabled', False):
+            self._poll_overlap_text()
         self._poll_review()
         if not self.started or len(payload) < AUDIO_META.size:
             raise LiveSessionError("LIVE_PROTOCOL_INVALID")
@@ -1587,6 +1827,8 @@ class LiveSession:
         self._poll_span_review(wait_seconds=8)
         if getattr(self, 'foreground_enabled', False):
             self._poll_foreground_review(wait_seconds=8)
+        if getattr(self, 'overlap_turn_enabled', False):
+            self._poll_overlap_text(wait_seconds=8)
         if getattr(self, 'turn_tracker', None):
             for run in self.turn_tracker.finish():
                 self._write_shadow_run(run)
@@ -1615,6 +1857,10 @@ class LiveSession:
             payload['span_metrics'] = self.span_metrics
         if getattr(self, 'foreground_enabled', False):
             payload['foreground_metrics'] = self.foreground_metrics
+        if getattr(self, 'overlap_turn_enabled', False):
+            payload['overlap_text_metrics'] = self.overlap_text_metrics
+        if getattr(self, 'successor_tail_enabled', False):
+            payload['successor_tail_metrics'] = self.successor_tail_metrics
         item = self.journal.append("stopped", payload)
         self._emit("stopped", reason_code=value["reason_code"],
                    captured_ms=self.clock.next_canonical // 16,
@@ -1640,6 +1886,8 @@ class LiveSession:
             self.foreground_diagnostics.close()
         if self.foreground_executor:
             self.foreground_executor.shutdown(wait=True, cancel_futures=True)
+        if self.overlap_executor:
+            self.overlap_executor.shutdown(wait=True, cancel_futures=True)
         if self.journal:
             self.journal.close()
         if self.turn_shadow:
@@ -1647,6 +1895,8 @@ class LiveSession:
         self.nemo.close()
         self.preview.close()
         self.final_asr.close()
+        if self.overlap_asr is not None:
+            self.overlap_asr.close()
 
 
 def execute(request_path: str, runtime: dict):

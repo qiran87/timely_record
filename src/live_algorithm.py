@@ -109,6 +109,22 @@ class LiveST2ForegroundConfig(LiveST2Config):
     foreground_reviews_per_minute: int = 3
 
 
+@dataclass(frozen=True)
+class LiveST2OverlapConfig(LiveST2ForegroundConfig):
+    """Opt-in source experiment; preserve the released ST2 configuration hash."""
+
+    overlap_turn_refinement_policy: str = 'bounded_bilateral_lexical_seam_v1'
+    overlap_text_review_policy: str = 'dual_redecode_clean_word_v1'
+    overlap_text_reviews_per_minute: int = 1
+
+
+@dataclass(frozen=True)
+class LiveST2SuccessorConfig(LiveST2OverlapConfig):
+    """Opt-in successor-confirmed review of a weak turn inside the prior source."""
+
+    successor_tail_review_policy: str = 'bounded_successor_posterior_tail_v1'
+
+
 class LiveOverloaded(RuntimeError):
     pass
 

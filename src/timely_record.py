@@ -1155,6 +1155,8 @@ def cli():
     parser.add_argument("--live-config-json", action="store_true")
     parser.add_argument("--live-config-strategy", choices=("B2", "B3", "B4", "B5", "B6", "ST1", "ST2"))
     parser.add_argument("--live-config-foreground-review", action="store_true")
+    parser.add_argument("--live-config-overlap-turn-refinement", action="store_true")
+    parser.add_argument("--live-config-successor-tail-review", action="store_true")
     parser.add_argument("--live-config-right-context-frames", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--runtime-manifest")
     parser.add_argument("--events-jsonl", action="store_true")
@@ -1190,9 +1192,17 @@ def cli():
             args.request_file, args.events_jsonl, args.setup, args.resume)):
             raise DemoError("ARGUMENT_CONFLICT", "Live config query takes no other product arguments")
         from dataclasses import replace
-        from live_algorithm import LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config, LiveST1Config, LiveST2Config, LiveST2ForegroundConfig, WholeSpanConfig
+        from live_algorithm import LiveB2Config, LiveB4Config, LiveB5Config, LiveB6Config, LiveST1Config, LiveST2Config, LiveST2ForegroundConfig, LiveST2OverlapConfig, LiveST2SuccessorConfig, WholeSpanConfig
         selected = args.live_config_strategy or 'ST2'
         foreground_review = args.live_config_foreground_review or args.live_config_strategy is None
+        successor_review = (args.live_config_successor_tail_review or
+                            foreground_review and selected == 'ST2' and
+                            not args.live_config_overlap_turn_refinement)
+        overlap_review = args.live_config_overlap_turn_refinement or successor_review
+        if args.live_config_overlap_turn_refinement and not foreground_review:
+            raise DemoError('ARGUMENT_CONFLICT', 'Overlap turn refinement requires foreground review')
+        if args.live_config_successor_tail_review and not args.live_config_overlap_turn_refinement:
+            raise DemoError('ARGUMENT_CONFLICT', 'Successor tail review requires overlap turn refinement')
         if foreground_review and selected != 'ST2':
             raise DemoError('ARGUMENT_CONFLICT', 'Foreground review requires ST2')
         if selected not in ('ST1', 'ST2') and args.live_config_right_context_frames != 1:
@@ -1204,7 +1214,9 @@ def cli():
                  "live.config.v4" if selected == "B4" else
                  "live.config.v3" if selected == "B3" else "live.config.v2",
                  "asr_strategy_id": selected,
-                 "algorithm_config_sha256": (replace(LiveST2ForegroundConfig() if foreground_review else LiveST2Config(),
+                 "algorithm_config_sha256": (replace(LiveST2SuccessorConfig() if successor_review else
+                                                      LiveST2OverlapConfig() if overlap_review else
+                                                      LiveST2ForegroundConfig() if foreground_review else LiveST2Config(),
                                                       right_context_frames=args.live_config_right_context_frames)
                                               if selected == 'ST2' else
                                               replace(LiveST1Config(), right_context_frames=args.live_config_right_context_frames)
@@ -1230,9 +1242,15 @@ def cli():
             value['word_alignment_policy'] = LiveST2Config().word_alignment_policy
             if foreground_review:
                 value['foreground_review_policy'] = 'pyannote_word_owner_v2'
+            if overlap_review:
+                value['overlap_turn_refinement_policy'] = LiveST2OverlapConfig().overlap_turn_refinement_policy
+                value['overlap_text_review_policy'] = LiveST2OverlapConfig().overlap_text_review_policy
+            if successor_review:
+                value['successor_tail_review_policy'] = LiveST2SuccessorConfig().successor_tail_review_policy
         print(json.dumps(value, separators=(",", ":")))
         return 0
-    if args.live_config_strategy is not None or args.live_config_foreground_review:
+    if (args.live_config_strategy is not None or args.live_config_foreground_review or
+            args.live_config_overlap_turn_refinement or args.live_config_successor_tail_review):
         raise DemoError("ARGUMENT_CONFLICT", "Live config strategy requires --live-config-json")
     if args.live_session or args.live_session_request:
         if (not args.runtime_manifest or args.live_session and (not args.request_file or args.live_session_request)

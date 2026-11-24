@@ -152,6 +152,86 @@ def _acoustic_turn_edges(runs: list[dict]) -> tuple[int, ...]:
     return tuple(edges)
 
 
+def refine_bilateral_overlap_seams(text: str, spans: list[dict],
+                                    runs: list[dict],
+                                    source_byte_boundaries: tuple[int, ...] = ()) -> tuple[list[dict], int]:
+    """Resolve a short mixed turn at a text seam backed by two acoustic owners.
+
+    Only uncertain tokens between confirmed different-speaker anchors may be
+    promoted. A unique punctuation or adjacent-repetition boundary locates the
+    turn; acoustic overlap and confirmed speech on both sides must support it.
+    """
+    encoded = text.encode('utf-8')
+    revised = [span.copy() for span in spans]
+    promoted = 0
+
+    def support(status, owner, start, end):
+        return sum(max(0, min(end, run['sample_end']) - max(start, run['sample_start']))
+                   for run in runs
+                   if run['speaker_status'] == status and
+                   (owner is None or run.get('speaker_ids') == [owner]) and
+                   (status != 'assigned' or run.get('evidence_complete')))
+
+    anchors = [i for i, span in enumerate(spans)
+               if span['speaker_status'] == 'assigned' and
+               span['time_evidence'] == 'aligned_acoustic']
+    for left_i, right_i in zip(anchors, anchors[1:]):
+        if not 1 <= right_i - left_i - 1 <= 6:
+            continue
+        left, right = spans[left_i], spans[right_i]
+        owner_left, owner_right = left['speaker_ids'][0], right['speaker_ids'][0]
+        middle = spans[left_i+1:right_i]
+        if (owner_left == owner_right or
+                any(span['speaker_status'] not in ('unknown', 'overlap') or
+                    span['time_evidence'] == 'cross_source_token' for span in middle) or
+                right['canonical_sample_start'] - left['canonical_sample_end'] > 750*16 or
+                any(left['char_byte_end'] < boundary < right['char_byte_start']
+                    for boundary in source_byte_boundaries)):
+            continue
+        candidates = []
+        for split_i in range(left_i+2, right_i):
+            byte_seam = spans[split_i]['char_byte_start']
+            if byte_seam in source_byte_boundaries:
+                continue
+            try:
+                char_seam = len(encoded[:byte_seam].decode('utf-8'))
+                before = encoded[spans[split_i-1]['char_byte_start']:byte_seam].decode('utf-8')
+            except UnicodeDecodeError:
+                continue
+            punctuation = bool(before) and unicodedata.category(before[-1])[0] == 'P'
+            repeated = False
+            for n in range(2, 7):
+                if not (n <= char_seam and char_seam+n <= len(text) and
+                        text[char_seam-n:char_seam] == text[char_seam:char_seam+n] and
+                        all(_substantive(c) for c in text[char_seam-n:char_seam+n])):
+                    continue
+                a = len(text[:char_seam-n].encode())
+                b = len(text[:char_seam+n].encode())
+                if left['char_byte_start'] < byte_seam and left['char_byte_end'] > a and \
+                        right['char_byte_start'] < b and right['char_byte_end'] > byte_seam:
+                    repeated = True
+                    break
+            if not (punctuation or repeated):
+                continue
+            seam = spans[split_i]['canonical_sample_start']
+            if not (left['canonical_sample_end'] < seam < right['canonical_sample_start']):
+                continue
+            if (support('assigned', owner_left, seam-600*16, seam) < 120*16 or
+                    support('assigned', owner_right, seam, seam+600*16) < 120*16 or
+                    support('overlap', None, seam-250*16, seam+250*16) < 80*16):
+                continue
+            candidates.append(split_i)
+        if len(candidates) != 1:
+            continue
+        split_i = candidates[0]
+        for i in range(left_i+1, right_i):
+            owner = owner_left if i < split_i else owner_right
+            revised[i].update(speaker_status='assigned', speaker_ids=[owner],
+                              time_evidence='bridged_acoustic')
+            promoted += 1
+    return revised, promoted
+
+
 def attribute_words(text: str, tokens: list[dict], runs: list[dict],
                     *, coverage_threshold: float = .80,
                     minimum_ms: int = 80, merge: bool = True,

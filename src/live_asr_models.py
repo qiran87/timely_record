@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 import hashlib
 import json
+import sys
 import time
 
 import numpy as np
@@ -28,8 +29,9 @@ class LocalASRError(RuntimeError):
 
 
 def verify_candidate_assets(model_id: str, model_dir: Path) -> str:
-    """Verify the opt-in local candidate against the repository lock file."""
-    lock_path = Path(__file__).resolve().parents[1] / "config/live_final_asr_candidates.v1.json"
+    """Verify a local ASR asset against the source or frozen engine lock."""
+    lock_root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
+    lock_path = lock_root / "config/live_final_asr_candidates.v1.json"
     try:
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         spec = lock["models"][model_id]

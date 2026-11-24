@@ -1,7 +1,7 @@
 {
   "schema_version": "live.final_asr_candidates.v1",
   "runtime": "sherpa-onnx 2.0.1 CPU x86_64",
-  "redistribution_status": "not reviewed; local experiments only",
+  "redistribution_status": "not reviewed; internal live baseline only",
   "models": {
     "firered-ctc-int8": {
       "local_directory": "model_store/mobile/asr-firered-ctc/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25",
