@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from live_finalize import (LiveFinalizeError, replay_span_revisions,
                            build_live_readable_blocks_v3, render_live_documents,
                            execute)
+from live_readable_turns import build_readable_turns_v1
+from unittest.mock import patch
 from live_journal import JournalWriter, canonical
 
 
@@ -52,6 +54,17 @@ class SpanFinalizeTests(unittest.TestCase):
             'capture_sessions': [{'capture_index': 1}]}, blocks, {})
         self.assertEqual(docs['meeting_transcript.md'].count('甲'), 1)
         self.assertEqual(docs['meeting_transcript.md'].count('乙'), 1)
+
+    def test_default_reader_projection_never_calls_semantic_model(self):
+        segments = [source()]
+        frozen = self.capture([span_event()])
+        replay_span_revisions(segments, frozen)
+        blocks = build_live_readable_blocks_v3(segments, frozen)
+        with patch('live_readable_l37.choose_relations',
+                   side_effect=AssertionError('model must stay off')):
+            projection = build_readable_turns_v1(
+                {'schema_version': '2.1', 'segments': segments}, blocks)
+        self.assertEqual(''.join(row['text'] for row in projection['turns']), '甲乙')
 
     def test_later_text_revision_invalidates_old_spans(self):
         segments = [source('甲乙丙')]
@@ -139,9 +152,15 @@ class SpanFinalizeTests(unittest.TestCase):
             manifest = json.loads((result / 'run_manifest.json').read_text())
             transcript = json.loads((result / 'transcript.json').read_text())
             readable = json.loads((result / 'readable_blocks.v3.json').read_text())
+            turns = json.loads((result / 'readable_turns.v1.json').read_text())
             summary_input = json.loads((result / 'summary_input.json').read_text())
             self.assertEqual((manifest['schema_version'], transcript['schema_version'],
-                              readable['schema_version']), ('3.1', '2.1', 'readable_blocks.v3'))
+                              readable['schema_version']), ('3.2', '2.1', 'readable_blocks.v3'))
+            self.assertEqual(turns['schema_version'], 'readable_turns.v1')
+            self.assertEqual([item['speaker_id'] for item in turns['turns']], ['speaker_1', 'speaker_2'])
+            self.assertIn('readable_turns.v1.json', manifest['artifact_hashes'])
+            self.assertIn('[00:00.000–00:00.500] speaker_1：甲',
+                          (output / 'meeting_readable_transcript.md').read_text())
             self.assertEqual(len(transcript['segments']), 1)
             self.assertEqual([block['text'] for block in readable['blocks']], ['甲', '乙'])
             self.assertEqual(summary_input['segments'][0]['speaker_status'], 'unknown')

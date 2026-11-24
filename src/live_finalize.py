@@ -11,6 +11,8 @@ import uuid
 
 from live_journal import canonical, read_prefix
 from live_word_attribution import validate_span_edit
+from live_readable_l37 import NoPreviewSpeaker
+from live_readable_turns import build_readable_turns_v1, render_readable_turns_v1
 from readable_transcript import display_text
 
 DOCUMENTS = ("meeting_transcript.md", "meeting_readable_transcript.md", "meeting_minutes.md")
@@ -271,7 +273,7 @@ def _visible_time_range(start_ms: int, end_ms: int) -> str:
             return f'{start}–{end}'
 
 
-def render_live_documents(transcript, readable_blocks, minutes):
+def render_live_documents(transcript, readable_blocks, minutes, readable_turns=None):
     segments = transcript['segments']
     captures = transcript['capture_sessions']
     if transcript.get('schema_version') in ('2.1', '3.1'):
@@ -303,6 +305,8 @@ def render_live_documents(transcript, readable_blocks, minutes):
             for capture in captures),
         'meeting_minutes.md': _render_minutes(minutes),
     }
+    if readable_turns is not None:
+        documents['meeting_readable_transcript.md'] = render_readable_turns_v1(readable_turns)
     if not segments:
         for name in ('meeting_transcript.md', 'meeting_readable_transcript.md'):
             documents[name] += '\n本次录入没有可确认的语音文字。\n'
@@ -471,6 +475,17 @@ def execute(core, request_path: str, runtime: dict) -> int:
                        build_live_readable_blocks(segments, frozen))
     _atomic_json(run / f'readable_blocks.v{readable_version}.json', {'schema_version': f'readable_blocks.v{readable_version}',
         'blocks': readable_blocks})
+    readable_turns = None
+    readable_fallback = None
+    if span_contract and segments:
+        try:
+            readable_turns = build_readable_turns_v1(transcript, readable_blocks)
+        except NoPreviewSpeaker:
+            readable_fallback = 'no_source_speaker_anchor'
+        except ValueError as exc:
+            raise LiveFinalizeError('JOURNAL_CORRUPT') from exc
+        if readable_turns is not None:
+            _atomic_json(run / 'readable_turns.v1.json', readable_turns)
     if legacy:
         _atomic_json(run / 'summary_input.json', {'schema_version': '1.0', 'input_sha256': text_hash,
             'duration_ms': sum(int(s['entries'][-1]['payload'].get('canonical_sample_end', 0) / 16)
@@ -496,7 +511,7 @@ def execute(core, request_path: str, runtime: dict) -> int:
             claim['segment_refs'] = [ref_map[id] for id in claim.pop('segment_ids', [])]
     minutes['source_kind'] = 'live_microphone'
     _atomic_json(run / 'minutes.json', minutes)
-    documents = render_live_documents(transcript, readable_blocks, minutes)
+    documents = render_live_documents(transcript, readable_blocks, minutes, readable_turns)
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     staging = output.parent / f'.{final_id}.staging'
     if staging.exists():
@@ -520,15 +535,20 @@ def execute(core, request_path: str, runtime: dict) -> int:
     status = 'completed_no_speech' if not segments else 'completed_with_warnings' if has_gap or has_unknown_span or any(
         c['close_state'] == 'recovered_prefix' for c in frozen) or any(
         s['speaker_status'] != 'assigned' for s in segments) else 'completed'
-    manifest = {'schema_version': ('4.1' if archived else '3.1') if span_contract else
+    manifest = {'schema_version': ('4.2' if archived else '3.2') if readable_turns is not None else
+                ('4.1' if archived else '3.1') if span_contract else
                 ('4.0' if archived else '3.0'),
         'source_kind': 'live_microphone', 'job_id': job_id,
         'run_id': final_id, 'command_id': request['command_id'], 'text_input_hash': text_hash,
         'status': status,
         'input_sha256': None, 'output_dir': str(output), 'output_hashes': hashes,
         'artifact_hashes': {name: _digest(run / name) for name in
-            ('transcript.json', 'minutes.json', f'readable_blocks.v{readable_version}.json')},
+            ('transcript.json', 'minutes.json', f'readable_blocks.v{readable_version}.json',
+             *(['readable_turns.v1.json'] if readable_turns is not None else []))},
         'manifest_revision': 1, 'finished_at': datetime.now(timezone.utc).isoformat()}
+    if span_contract:
+        manifest['readable_projection'] = ('readable_turns.v1' if readable_turns is not None
+                                           else readable_fallback or 'no_speech')
     if archived:
         manifest.update(audio_policy='archived', audio_owner='timely_record_apps',
                         audio_persisted_by_core=False)

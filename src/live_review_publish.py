@@ -18,7 +18,10 @@ import uuid
 import timely_record as core
 from live_audio_review_contract import digest, managed_path
 from live_journal import canonical
-from live_finalize import DOCUMENTS, SECTIONS, _atomic_json, render_live_documents
+from live_finalize import (DOCUMENTS, SECTIONS, _atomic_json,
+                           build_live_readable_blocks_v3, render_live_documents)
+from live_readable_l37 import NoPreviewSpeaker
+from live_readable_turns import build_readable_turns_v1
 from live_reviewed_transcript import apply_approved_boundary_edits
 from readable_transcript import display_text
 
@@ -55,7 +58,7 @@ def publish(managed_root: Path, job_id: str, parent_run_id: str, new_run_id: str
     source_output_prefix = f'outputs/{job_id}/{parent_run_id}'
     parent_manifest_path = managed_path(managed_root, f'{parent_prefix}/run_manifest.json')
     parent_manifest = json.loads(parent_manifest_path.read_text(encoding='utf-8'))
-    if (parent_manifest.get('schema_version') != '4.0' or
+    if (parent_manifest.get('schema_version') not in ('4.0', '4.1', '4.2') or
             parent_manifest.get('job_id') != job_id or
             parent_manifest.get('run_id') != parent_run_id or
             parent_manifest.get('status') not in ('completed', 'completed_with_warnings') or
@@ -86,6 +89,20 @@ def publish(managed_root: Path, job_id: str, parent_run_id: str, new_run_id: str
         raise ValueError('Archived audio hash mismatch')
     revised, ledger = apply_approved_boundary_edits(transcript, review, approval)
     revised_transcript = deepcopy(transcript)
+    span_contract = transcript.get('schema_version') == '3.1'
+    if span_contract:
+        changed = {tuple(ref) for edit in ledger for ref in
+                   (edit['left_ref'], edit['right_ref'])}
+        for segment in revised:
+            if (segment['session_id'], segment['id']) in changed:
+                # The approved text edit invalidates every old byte offset.
+                segment['speaker_spans'] = [{
+                    'char_byte_start': 0,
+                    'char_byte_end': len(segment['text'].encode('utf-8')),
+                    'canonical_sample_start': segment['canonical_sample_start'],
+                    'canonical_sample_end': segment['canonical_sample_end'],
+                    'speaker_status': 'unknown', 'speaker_ids': [],
+                    'time_evidence': 'invalidated_text_revision'}]
     revised_transcript['segments'] = revised
     reviewed_text_hash = sha256(canonical([{'session_id': item['session_id'],
         'segment_id': item['id'], 'text': item['text']} for item in revised])).hexdigest()
@@ -110,40 +127,67 @@ def publish(managed_root: Path, job_id: str, parent_run_id: str, new_run_id: str
             'edits': ledger})
         shutil.copyfile(review_path, run_staging / 'boundary_review.v1.json')
         shutil.copyfile(approval_path, run_staging / 'boundary_approval.v1.json')
-        source_readable = managed_path(managed_root, f'{parent_prefix}/readable_blocks.v2.json')
-        if digest(source_readable) != parent_manifest.get('artifact_hashes', {}).get('readable_blocks.v2.json'):
+        readable_name = 'readable_blocks.v3.json' if span_contract else 'readable_blocks.v2.json'
+        source_readable = managed_path(managed_root, f'{parent_prefix}/{readable_name}')
+        if digest(source_readable) != parent_manifest.get('artifact_hashes', {}).get(readable_name):
             raise ValueError('Parent readable blocks hash mismatch')
         source_blocks = json.loads(source_readable.read_text(encoding='utf-8'))
-        if source_blocks.get('schema_version') != 'readable_blocks.v2':
+        if source_blocks.get('schema_version') != ('readable_blocks.v3' if span_contract else 'readable_blocks.v2'):
             raise ValueError('Parent readable blocks contract mismatch')
-        readable = deepcopy(source_blocks['blocks'])
-        by_ref = {(item['session_id'], item['id']): item for item in revised}
-        covered = []
-        for block in readable:
-            refs = [(ref['session_id'], ref['segment_id']) for ref in block['source_refs']]
-            if any(ref not in by_ref for ref in refs):
-                raise ValueError('Parent readable block has unknown source')
-            covered.extend(refs)
-            block['text'] = display_text([{'text': by_ref[ref]['text']} for ref in refs])
-        if covered != [(item['session_id'], item['id']) for item in revised]:
-            raise ValueError('Parent readable blocks do not cover source order')
-        _atomic_json(run_staging / 'readable_blocks.v2.json', {
-            'schema_version': 'readable_blocks.v2', 'blocks': readable})
+        if span_contract:
+            if source_blocks.get('blocks') != build_live_readable_blocks_v3(transcript['segments'], []):
+                raise ValueError('Parent readable spans differ from transcript')
+            readable = build_live_readable_blocks_v3(revised, [])
+            projection = None
+            if revised:
+                try:
+                    projection = build_readable_turns_v1(revised_transcript, readable)
+                except NoPreviewSpeaker:
+                    pass
+            if projection is not None:
+                _atomic_json(run_staging / 'readable_turns.v1.json', projection)
+        else:
+            readable = deepcopy(source_blocks['blocks'])
+            by_ref = {(item['session_id'], item['id']): item for item in revised}
+            covered = []
+            for block in readable:
+                refs = [(ref['session_id'], ref['segment_id']) for ref in block['source_refs']]
+                if any(ref not in by_ref for ref in refs):
+                    raise ValueError('Parent readable block has unknown source')
+                covered.extend(refs)
+                block['text'] = display_text([{'text': by_ref[ref]['text']} for ref in refs])
+            if covered != [(item['session_id'], item['id']) for item in revised]:
+                raise ValueError('Parent readable blocks do not cover source order')
+        _atomic_json(run_staging / readable_name, {
+            'schema_version': 'readable_blocks.v3' if span_contract else 'readable_blocks.v2',
+            'blocks': readable})
         parent_summary_path = managed_path(managed_root, f'{parent_prefix}/summary_input.json')
         parent_duration = json.loads(parent_summary_path.read_text(encoding='utf-8')).get('duration_ms')
         minimum_duration = max((item['end_ms'] for item in revised), default=0)
         if (type(parent_duration) is not int or
                 not minimum_duration <= parent_duration <= 3_600_000):
             raise ValueError('Parent summary duration invalid')
+        summary_segments = []
+        for index, item in enumerate(revised, 1):
+            status, ids, flags = item['speaker_status'], item['speaker_ids'], item['flags']
+            if span_contract:
+                labels = {(span['speaker_status'], tuple(span['speaker_ids']))
+                          for span in item['speaker_spans']}
+                if len(labels) == 1:
+                    status, ids = next(iter(labels))
+                    ids = list(ids)
+                else:
+                    status, ids = 'unknown', []
+                    flags = [*flags, 'speaker_mixed_span']
+            summary_segments.append({'id': f'seg_{index:04d}', 'start_ms': item['start_ms'],
+                'end_ms': item['end_ms'], 'speaker_ids': ids,
+                'speaker_status': status, 'language': item['language'],
+                'text': item['text'], 'flags': flags})
         summary_input = {'schema_version': '1.0',
             'input_sha256': transcript['text_input_hash'],
             'reviewed_text_sha256': reviewed_text_hash,
             'duration_ms': parent_duration,
-            'segments': [{'id': f'seg_{index:04d}', 'start_ms': item['start_ms'],
-                'end_ms': item['end_ms'], 'speaker_ids': item['speaker_ids'],
-                'speaker_status': item['speaker_status'], 'language': item['language'],
-                'text': item['text'], 'flags': item['flags']}
-                for index, item in enumerate(revised, 1)]}
+            'segments': summary_segments}
         _atomic_json(run_staging / 'summary_input.json', summary_input)
         summary_work = run_staging / 'summary_work'
         summary_work.mkdir()
@@ -162,7 +206,8 @@ def publish(managed_root: Path, job_id: str, parent_run_id: str, new_run_id: str
         minutes['source_kind'] = 'live_microphone'
         _atomic_json(run_staging / 'minutes.json', minutes)
         output_staging.mkdir(mode=0o700)
-        documents = render_live_documents(revised_transcript, readable, minutes)
+        documents = render_live_documents(revised_transcript, readable, minutes,
+                                          projection if span_contract else None)
         for name, content in documents.items():
             _write_document(output_staging / name, content)
         shutil.copyfile(wav_path, output_staging / 'meeting_recording.wav')
@@ -171,17 +216,26 @@ def publish(managed_root: Path, job_id: str, parent_run_id: str, new_run_id: str
         derived_archive = {**archive,
             'wav_relpath': f'outputs/{job_id}/{new_run_id}/meeting_recording.wav'}
         _atomic_json(output_staging / 'audio_archive.v1.json', derived_archive)
+        artifact_names = ['transcript.json', 'minutes.json', readable_name]
+        if span_contract and projection is not None:
+            artifact_names.append('readable_turns.v1.json')
         manifest = {**parent_manifest, 'run_id': new_run_id,
+            'schema_version': ('4.2' if projection is not None else '4.1') if span_contract else '4.0',
+            'status': 'completed_with_warnings' if span_contract and any(
+                span['speaker_status'] != 'assigned' for item in revised
+                for span in item['speaker_spans']) else parent_manifest['status'],
             'command_id': str(uuid.uuid4()), 'output_dir': str(output),
             'output_hashes': {name: digest(output_staging / name) for name in DOCUMENTS},
-            'artifact_hashes': {name: digest(run_staging / name) for name in
-                ('transcript.json', 'minutes.json', 'readable_blocks.v2.json')},
+            'artifact_hashes': {name: digest(run_staging / name) for name in artifact_names},
             'manifest_revision': 1, 'finished_at': datetime.now(utc_timezone.utc).isoformat(),
             'reviewed_from_run_id': parent_run_id,
             'reviewed_text_sha256': reviewed_text_hash,
             'reviewed_edits_sha256': digest(run_staging / 'reviewed_edits.v1.json'),
             'review_artifact_hashes': {name: digest(run_staging / name) for name in
                 ('boundary_review.v1.json', 'boundary_approval.v1.json', 'reviewed_edits.v1.json')}}
+        if span_contract:
+            manifest['readable_projection'] = ('readable_turns.v1' if projection is not None
+                                               else 'no_source_speaker_anchor')
         _atomic_json(run_staging / 'run_manifest.json', manifest)
         output_staging.rename(output)
         run_staging.rename(run)
