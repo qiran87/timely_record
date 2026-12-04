@@ -82,6 +82,16 @@ class LiveNemotron:
             raise DiarizationError("Expected mono PCM")
         self._check(self.push_f32(self.stream, data.ctypes.data_as(c.POINTER(c.c_float)), len(data), 16000))
 
+    def reset_stream(self):
+        """Start a new capture with the loaded weights but no prior speaker state."""
+        if self.stream.value:
+            self.close_stream(self.stream)
+        self.stream = c.c_void_p()
+        self._check(self.open(self.model, c.byref(self.stream)))
+        self.next_frame = 0
+        self.copy_bytes = 0
+        self.missing_frames = 0
+
     def poll(self) -> tuple[int, list[tuple[int, tuple[float, ...]]]]:
         """Return only new frames, plus number of irretrievably compacted frames."""
         first, end = self.frame_start(self.stream), self.frame_count(self.stream)

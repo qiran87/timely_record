@@ -79,7 +79,7 @@ def read_frame(stream):
     if len(raw) != HEADER.size:
         raise LiveSessionError("LIVE_PROTOCOL_INVALID")
     magic, version, kind, reserved, length = HEADER.unpack(raw)
-    if magic != MAGIC or version != 1 or reserved or kind not in (1, 2, 3) or length > (MAX_AUDIO if kind == 2 else MAX_CONTROL):
+    if magic != MAGIC or version != 1 or reserved or kind not in (1, 2, 3, 4) or length > (MAX_AUDIO if kind == 2 else MAX_CONTROL):
         raise LiveSessionError("LIVE_PROTOCOL_INVALID")
     return kind, read_exact(stream, length)
 
@@ -154,8 +154,29 @@ class StatefulResampler:
         return result
 
 
+class LiveReusableResources:
+    """Loaded, session-independent models owned by one reusable live worker."""
+
+    def __init__(self, session, identity):
+        self.identity = identity
+        self.final_asr = session.final_asr
+        self.overlap_asr = session.overlap_asr
+        self.preview = session.preview
+        self.nemo = session.nemo
+        self.review_ranker = session.review_ranker
+        self.foreground_client = session.foreground_client
+        self.final_asset_lock_sha256 = getattr(session, 'final_asset_lock_sha256', None)
+        self.overlap_asr_asset_lock_sha256 = getattr(session, 'overlap_asr_asset_lock_sha256', None)
+
+    def close(self):
+        for value in (self.foreground_client, self.nemo, self.preview,
+                      self.final_asr, self.overlap_asr):
+            if value is not None:
+                value.close()
+
+
 class LiveSession:
-    def __init__(self, request: dict, runtime: dict):
+    def __init__(self, request: dict, runtime: dict, shared: LiveReusableResources | None = None):
         self.request = request
         self.strategy_version = (8 if request.get('schema_version') == 'live.session.request.v8' else
                                  7 if request.get('schema_version') == 'live.session.request.v7' else
@@ -234,6 +255,13 @@ class LiveSession:
         preview_dir = Path(request["preview_model_root"])
         if not preview_dir.is_absolute() or not preview_dir.is_dir():
             raise LiveSessionError("MODEL_NOT_READY")
+        self.model_identity = (self.strategy_version, self.config.digest(),
+            str(model.resolve()), str(preview_dir.resolve()),
+            runtime.get('asset_binding_sha256'), runtime.get('asset_manifest_sha256'),
+            runtime.get('foreground_model_dir'), runtime.get('overlap_asr_model_dir'))
+        if shared is not None and shared.identity != self.model_identity:
+            raise LiveSessionError('ENGINE_INCOMPATIBLE')
+        self.shared = shared
         import sherpa_onnx
         vad_config = sherpa_onnx.VadModelConfig()
         vad_config.silero_vad.model = str(model / "shared/silero-vad/silero_vad.onnx")
@@ -244,7 +272,11 @@ class LiveSession:
         vad_config.sample_rate = 16000
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=17)
         threads = min(2, max(1, os.cpu_count() or 1))
-        if self.strategy_version == 3:
+        if shared is not None:
+            self.final_asr = shared.final_asr
+            if self.strategy_version == 3:
+                self.final_asset_lock_sha256 = shared.final_asset_lock_sha256
+        elif self.strategy_version == 3:
             final = request.get('final_asr')
             if (not isinstance(final, dict) or final.get('model_id') not in MODEL_FILES or
                     not isinstance(final.get('model_dir'), str) or
@@ -269,7 +301,10 @@ class LiveSession:
                                      'skipped_stale': 0, 'failed': 0, 'reviews': []}
         self.successor_tail_metrics = {'eligible_pairs': 0, 'revised': 0,
                                        'abstained': 0}
-        if self.overlap_turn_enabled:
+        if shared is not None:
+            self.overlap_asr = shared.overlap_asr
+            self.overlap_asr_asset_lock_sha256 = shared.overlap_asr_asset_lock_sha256
+        elif self.overlap_turn_enabled:
             candidate = Path(runtime.get('overlap_asr_model_dir', ''))
             if not candidate.is_absolute() or not candidate.is_dir():
                 raise LiveSessionError('MODEL_NOT_READY')
@@ -278,13 +313,20 @@ class LiveSession:
                     'qwen3-asr-0.6b-int8', candidate)
                 self.overlap_asr = OfflineFinalASR('qwen3-asr-0.6b-int8', candidate,
                                                     threads=threads, max_seconds=8)
-                self.overlap_executor = ThreadPoolExecutor(max_workers=1,
-                    thread_name_prefix='live-overlap-asr')
             except LocalASRError as error:
                 raise LiveSessionError('MODEL_NOT_READY') from error
-        self.preview = ParaformerPreview(preview_dir, threads)
-        self.nemo = LiveNemotron(nemo_library(runtime), model / "speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
-                                 right_context_frames=self.config.right_context_frames if self.strategy_version in (7, 8) else None)
+        if self.overlap_turn_enabled:
+            self.overlap_executor = ThreadPoolExecutor(max_workers=1,
+                thread_name_prefix='live-overlap-asr')
+        if shared is not None:
+            self.preview = shared.preview
+            self.preview.reset_stream()
+            self.nemo = shared.nemo
+            self.nemo.reset_stream()
+        else:
+            self.preview = ParaformerPreview(preview_dir, threads)
+            self.nemo = LiveNemotron(nemo_library(runtime), model / "speaker-nemotron3/Nemotron-3-Diarization.q8_0.gguf",
+                                     right_context_frames=self.config.right_context_frames if self.strategy_version in (7, 8) else None)
         self.turn_tracker = (SpeakerTurnTracker(self.nemo.frame_seconds,
             TurnPolicy(speaker_on=self.config.speaker_on, speaker_off=self.config.speaker_off,
                        margin=self.config.speaker_margin, candidate_min_ms=self.config.candidate_min_ms,
@@ -326,7 +368,7 @@ class LiveSession:
                              'asr_timestamps_used': 0, 'fallback_alignment_used': 0}
         self.foreground_executor = None
         self.foreground_cancel = Event()
-        self.foreground_client = None
+        self.foreground_client = shared.foreground_client if shared is not None else None
         self.foreground_job = None
         self.foreground_buckets = {}
         self.foreground_deferred = deque()
@@ -371,7 +413,7 @@ class LiveSession:
         self.recent_segments = {}
         self.last_segment = None
         self.pending_preview = None
-        self.review_ranker = None
+        self.review_ranker = shared.review_ranker if shared is not None else None
         self.review_pending = []
         self.review_future = None
         self.review_batch = []
@@ -410,7 +452,7 @@ class LiveSession:
         # segment submission would block the live audio consumer.
         warm_lexicon = (self.review_enabled and self.review_llama.is_file() and
                         self.review_model.is_file())
-        if warm_lexicon and self.foreground_enabled:
+        if warm_lexicon and self.review_ranker is None and self.foreground_enabled and self.foreground_client is None:
             # Foreground worker startup is already a long preparation step.
             # Prepare the independent lexicon in parallel, then join before
             # emitting ready. Neither job runs while capture is active.
@@ -420,10 +462,10 @@ class LiveSession:
                 self._start_foreground_client()
                 self.review_ranker = future.result()
         else:
-            if warm_lexicon:
+            if warm_lexicon and self.review_ranker is None:
                 from boundary_lexical import LexicalRanker
                 self.review_ranker = LexicalRanker()
-            if self.foreground_enabled:
+            if self.foreground_enabled and self.foreground_client is None:
                 # A cold frozen worker could miss the first minutes of speech.
                 self._start_foreground_client()
         fields = {"algorithm_config_sha256": self.config.digest()}
@@ -440,8 +482,18 @@ class LiveSession:
         self._emit("ready", **fields)
 
     def start(self, value):
-        if self.started or value != {"session_id": self.session_id} or self.run.exists():
+        if (self.started or not isinstance(value, dict) or
+                set(value) not in ({'session_id'}, {'session_id', 'hotword_corrections'}) or
+                value.get('session_id') != self.session_id or self.run.exists()):
             raise LiveSessionError("LIVE_PROTOCOL_INVALID")
+        if 'hotword_corrections' in value:
+            if self.strategy_version not in (2, 4, 5, 6, 7, 8) and value['hotword_corrections']:
+                raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+            try:
+                self.hotwords = ExactHotwords(value['hotword_corrections'])
+            except (HotwordConfigError, TypeError, ValueError) as error:
+                raise LiveSessionError('LIVE_PROTOCOL_INVALID') from error
+            self.request['hotword_corrections'] = value['hotword_corrections']
         self.run.mkdir(parents=True, mode=0o700)
         if getattr(self, 'turn_tracker', None):
             self.turn_shadow = (self.run / 'speaker_turn_shadow.v1.jsonl').open('w', encoding='utf-8')
@@ -1884,16 +1936,16 @@ class LiveSession:
                    journal_seq=item["seq"], journal_hash=item["entry_hash"])
         return 0
 
-    def close(self):
+    def close(self, *, retain_models=False):
         self.foreground_cancel.set()
         if self.review_executor:
             self.review_cancel.set()
-            self.review_executor.shutdown(wait=False, cancel_futures=True)
+            self.review_executor.shutdown(wait=retain_models, cancel_futures=True)
+        if self.span_executor:
+            self.span_executor.shutdown(wait=retain_models, cancel_futures=True)
         if self.span_client:
             self.span_client.close()
-        if self.span_executor:
-            self.span_executor.shutdown(wait=False, cancel_futures=True)
-        if self.foreground_client:
+        if self.foreground_client and not retain_models:
             self.foreground_client.close()
         if self.foreground_diagnostics:
             for item in self.foreground_deferred:
@@ -1909,14 +1961,15 @@ class LiveSession:
             self.journal.close()
         if self.turn_shadow:
             self.turn_shadow.close()
-        self.nemo.close()
-        self.preview.close()
-        self.final_asr.close()
-        if self.overlap_asr is not None:
-            self.overlap_asr.close()
+        if not retain_models:
+            self.nemo.close()
+            self.preview.close()
+            self.final_asr.close()
+            if self.overlap_asr is not None:
+                self.overlap_asr.close()
 
 
-def execute(request_path: str, runtime: dict):
+def _load_session_request(request_path: str, runtime: dict):
     request = json.loads(Path(request_path).read_text(encoding="utf-8"))
     if request.get("schema_version") not in ("live.session.request.v1", "live.session.request.v2",
                                               "live.session.request.v3", "live.session.request.v4",
@@ -1926,6 +1979,11 @@ def execute(request_path: str, runtime: dict):
     if (runtime.get("schema_version") == "runtime_manifest.v2" and
             request.get("managed_data_root") != runtime.get("managed_data_root")):
         raise LiveSessionError("LIVE_PATH_INVALID")
+    return request
+
+
+def execute(request_path: str, runtime: dict):
+    request = _load_session_request(request_path, runtime)
     session = LiveSession(request, runtime)
     try:
         session.ready()
@@ -1935,8 +1993,68 @@ def execute(request_path: str, runtime: dict):
                 session.start(json_control(payload))
             elif kind == 2:
                 session.audio(payload)
-            else:
+            elif kind == 3:
                 return session.stop(json_control(payload))
+            else:
+                raise LiveSessionError("LIVE_PROTOCOL_INVALID")
         raise LiveSessionError("LIVE_WORKER_EXITED")
     finally:
         session.close()
+
+
+def execute_reusable(request_path: str, runtime: dict):
+    """Keep model weights resident while each capture gets fresh acoustic state."""
+    if runtime.get('schema_version') != 'runtime_manifest.v2':
+        raise LiveSessionError('RUNTIME_MANIFEST_INVALID')
+    shared = None
+    session = None
+    next_path = request_path
+    try:
+        while True:
+            request = _load_session_request(next_path, runtime)
+            session = LiveSession(request, runtime, shared=shared)
+            session.ready()
+            while True:
+                frame = read_frame(sys.stdin.buffer)
+                if frame is None:
+                    if session.started:
+                        raise LiveSessionError('LIVE_WORKER_EXITED')
+                    return 0
+                kind, payload = frame
+                if kind == 1:
+                    session.start(json_control(payload))
+                elif kind == 2:
+                    session.audio(payload)
+                elif kind == 3:
+                    session.stop(json_control(payload))
+                    break
+                elif kind == 4 and not session.started:
+                    break
+                else:
+                    raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+            if shared is None:
+                shared = LiveReusableResources(session, session.model_identity)
+            session.close(retain_models=True)
+            session._emit('idle')
+            session = None
+            # A startup warmup may release its preflight reservation after
+            # loading, without creating a recording task. The next request
+            # then arrives later through the existing reconfigure frame.
+            parked = kind == 4 and json_control(payload) == {'park': True}
+            command = read_frame(sys.stdin.buffer) if kind == 3 or parked else (kind, payload)
+            if command is None:
+                return 0
+            if command[0] != 4:
+                raise LiveSessionError('LIVE_PROTOCOL_INVALID')
+            control = json_control(command[1])
+            path = control.get('request_path')
+            root = Path(runtime['managed_data_root']).resolve() / 'runtime'
+            if (not isinstance(path, str) or not path or
+                    Path(path).resolve().parent != root):
+                raise LiveSessionError('LIVE_PATH_INVALID')
+            next_path = path
+    finally:
+        if session is not None:
+            session.close(retain_models=shared is not None)
+        if shared is not None:
+            shared.close()

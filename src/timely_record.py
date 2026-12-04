@@ -1149,6 +1149,7 @@ def cli():
     parser.add_argument("--json-preflight", action="store_true")
     parser.add_argument("--request-file")
     parser.add_argument("--live-session", action="store_true")
+    parser.add_argument("--live-session-reusable", action="store_true")
     parser.add_argument("--live-session-request")
     parser.add_argument("--finalize-live-task", nargs="?", const="__REQUEST_FILE__")
     parser.add_argument("--auto-review-live", action="store_true")
@@ -1172,8 +1173,15 @@ def cli():
     parser.add_argument("--num-speakers", type=int, help="Exact count of distinguishable voices in the recording (1–8), including audible background speakers; omit for automatic estimation")
     parser.add_argument("--resume")
     args = parser.parse_args()
+    if args.live_session_reusable and (not args.request_file or not args.runtime_manifest or
+            any((args.live_session, args.live_session_request, args.auto_review_live,
+                 args.finalize_live_task, args.live_config_json, args.protocol_version,
+                 args.probe_input_json, args.json_preflight, args.events_jsonl,
+                 args.setup, args.resume, args.input, args.pipeline, args.output_dir,
+                 args.config))):
+        raise DemoError('ARGUMENT_CONFLICT', 'Reusable live worker requires only request and runtime manifest')
     if args.auto_review_live:
-        if (not args.request_file or not args.runtime_manifest or any((args.live_session,
+        if (not args.request_file or not args.runtime_manifest or any((args.live_session, args.live_session_reusable,
             args.live_session_request, args.finalize_live_task, args.live_config_json,
             args.protocol_version, args.probe_input_json, args.json_preflight,
             args.events_jsonl, args.setup, args.resume, args.input, args.pipeline,
@@ -1187,7 +1195,7 @@ def cli():
                          ensure_ascii=False, separators=(',', ':')))
         return 0
     if args.live_config_json:
-        if any((args.live_session, args.live_session_request, args.finalize_live_task, args.runtime_manifest,
+        if any((args.live_session, args.live_session_reusable, args.live_session_request, args.finalize_live_task, args.runtime_manifest,
             args.protocol_version, args.probe_input_json, args.json_preflight,
             args.request_file, args.events_jsonl, args.setup, args.resume)):
             raise DemoError("ARGUMENT_CONFLICT", "Live config query takes no other product arguments")
@@ -1252,21 +1260,24 @@ def cli():
     if (args.live_config_strategy is not None or args.live_config_foreground_review or
             args.live_config_overlap_turn_refinement or args.live_config_successor_tail_review):
         raise DemoError("ARGUMENT_CONFLICT", "Live config strategy requires --live-config-json")
-    if args.live_session or args.live_session_request:
-        if (not args.runtime_manifest or args.live_session and (not args.request_file or args.live_session_request)
+    if args.live_session or args.live_session_reusable or args.live_session_request:
+        if (not args.runtime_manifest or args.live_session and (not args.request_file or args.live_session_request or args.live_session_reusable)
+            or args.live_session_reusable and (not args.request_file or args.live_session_request)
             or args.live_session_request and args.request_file or any((args.protocol_version, args.probe_input_json,
             args.json_preflight, args.finalize_live_task, args.events_jsonl, args.setup, args.resume,
             args.input, args.pipeline, args.output_dir, args.config))):
             raise DemoError("ARGUMENT_CONFLICT", "Live session requires only request and runtime manifest")
-        from live_session import execute as live_execute
+        from live_session import execute as live_execute, execute_reusable
         runtime = product_runtime(args.runtime_manifest)
-        if args.live_session and runtime["schema_version"] != "runtime_manifest.v2":
+        if (args.live_session or args.live_session_reusable) and runtime["schema_version"] != "runtime_manifest.v2":
             raise DemoError("RUNTIME_MANIFEST_INVALID", "Live session requires runtime manifest v2")
+        if args.live_session_reusable:
+            return execute_reusable(args.request_file, runtime)
         return live_execute(args.request_file if args.live_session else args.live_session_request, runtime)
     if args.finalize_live_task:
         if (not args.runtime_manifest or args.finalize_live_task == "__REQUEST_FILE__" and not args.request_file
             or args.finalize_live_task != "__REQUEST_FILE__" and args.request_file
-            or any((args.live_session, args.live_session_request, args.protocol_version,
+            or any((args.live_session, args.live_session_reusable, args.live_session_request, args.protocol_version,
             args.probe_input_json, args.json_preflight, args.events_jsonl,
             args.setup, args.resume, args.input, args.pipeline, args.output_dir, args.config))):
             raise DemoError("ARGUMENT_CONFLICT", "Live finalizer requires only request and runtime manifest")

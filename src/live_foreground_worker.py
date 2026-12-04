@@ -6,11 +6,6 @@ import base64
 import json
 import sys
 
-import numpy as np
-import torch
-from pyannote.audio import Pipeline
-
-
 def segments(annotation, start_sample):
     result = []
     for turn, speaker in annotation:
@@ -25,6 +20,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--model-dir', required=True)
     args = parser.parse_args()
+    # Let the frozen executable answer --help before importing Torch/pyannote.
+    # Importing them may trigger macOS font discovery and take minutes.
+    import numpy as np
+    import torch
+    from pyannote.audio import Pipeline
     torch.set_num_threads(4)
     pipeline = Pipeline.from_pretrained(args.model_dir)
     print(json.dumps({'kind': 'ready'}), flush=True)

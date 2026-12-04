@@ -37,6 +37,10 @@ class ParaformerPreview:
         self.stream = self.recognizer.create_stream()
         return text
 
+    def reset_stream(self):
+        """Keep the recognizer loaded while discarding a prior capture's tokens."""
+        self.stream = self.recognizer.create_stream()
+
     def close(self):
         self.stream = None
         self.recognizer = None
