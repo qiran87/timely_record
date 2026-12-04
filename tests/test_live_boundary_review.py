@@ -4,11 +4,37 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.boundary_lexical import bridge_difference, phonetic_distance
+from src.boundary_lexical import LexicalRanker, bridge_difference, phonetic_distance
 from src.live_boundary_review import choose_with_context, local_candidates, select_boundaries
 
 
 class BoundaryReviewTest(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec('jieba') and
+                         importlib.util.find_spec('pypinyin'), 'optional review dependencies')
+    def test_indexed_candidates_and_rank_match_exhaustive_rule(self):
+        ranker = LexicalRanker()
+        samples = [('工程', '二期', '招标'), ('公告', '发布', '时间'),
+                   ('设计', '一是', '方案'), ('项目管理', '需要', '完成'),
+                   ('中华人民共和国', '', ''), ('座位', '请到', '上')]
+
+        def exhaustive(source):
+            return {word for word, _ in ranker.by_size.get(len(source), ())
+                    if phonetic_distance(word, source) <= 0.9}
+
+        for source, left, right in samples:
+            with self.subTest(source=source):
+                self.assertEqual(ranker.phonetic_candidates(source), exhaustive(source))
+                actual = ranker.rank([source], left, right)
+                with patch.object(ranker, 'phonetic_candidates', side_effect=exhaustive):
+                    expected = ranker.rank([source], left, right)
+                self.assertEqual(actual, expected)
+        # The live review often compares two independent ASR observations.
+        heard = ['工程', '工成']
+        actual = ranker.rank(heard, '二期', '招标')
+        with patch.object(ranker, 'phonetic_candidates', side_effect=exhaustive):
+            expected = ranker.rank(heard, '二期', '招标')
+        self.assertEqual(actual, expected)
+
     @unittest.skipUnless(importlib.util.find_spec('pypinyin'), 'optional review dependency')
     def test_phonetic_channel_rejects_unheard_syllables(self):
         self.assertEqual(phonetic_distance('座位', '坐位'), 0)

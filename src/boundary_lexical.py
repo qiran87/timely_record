@@ -130,6 +130,57 @@ class LexicalRanker:
                 if len(word) == 2:
                     self.max_prefix2[word[0]] = max(self.max_prefix2.get(word[0], 0), frequency)
         self.by_size = by_size
+        # Build once before capture. A query then visits only pronunciations
+        # reachable within the same acoustic budget as phonetic_distance.
+        # Keep the original distance function as the final authority so the
+        # index cannot broaden the candidate set.
+        self.phonetic_index = {length: {} for length in (2, 3, 4)}
+        self.syllables = set()
+        for length, words in by_size.items():
+            index = self.phonetic_index[length]
+            for word, _ in words:
+                signature = pronunciation(word)
+                index.setdefault(signature, []).append(word)
+                self.syllables.update(signature)
+        self.syllables = tuple(self.syllables)
+
+    @staticmethod
+    def _syllable_cost(source, candidate):
+        syllable, initial, final = source
+        other, other_initial, other_final = candidate
+        if syllable == other:
+            return 0.0
+        if initial == other_initial and _edit_distance(final, other_final) == 1:
+            return 0.35
+        if final == other_final and frozenset((initial, other_initial)) in _CONFUSABLE_INITIALS:
+            return 0.45
+        return math.inf
+
+    def phonetic_candidates(self, source: str) -> set[str]:
+        """Return exactly the generic-lexicon words within the 0.9 budget."""
+        if not _han_word(source):
+            return set()
+        choices = []
+        for syllable in pronunciation(source):
+            choices.append([(other, cost) for other in self.syllables
+                            if (cost := self._syllable_cost(syllable, other)) <= 0.9])
+        index = self.phonetic_index[len(source)]
+        found = set()
+
+        def visit(position, signature, cost):
+            if position == len(choices):
+                for word in index.get(tuple(signature), ()):
+                    if phonetic_distance(word, source) <= 0.9:
+                        found.add(word)
+                return
+            for other, extra in choices[position]:
+                if cost + extra <= 0.9:
+                    signature.append(other)
+                    visit(position + 1, signature, cost + extra)
+                    signature.pop()
+
+        visit(0, [], 0.0)
+        return found
 
     def likely_bound_final(self, char: str) -> bool:
         """One-character tail more often begins a common two-character word."""
@@ -149,9 +200,7 @@ class LexicalRanker:
             return []
         candidates = set(heard)
         for source in heard:
-            for word, _ in self.by_size[len(source)]:
-                if phonetic_distance(word, source) <= 0.9:
-                    candidates.add(word)
+            candidates.update(self.phonetic_candidates(source))
         ranked = []
         for word in candidates:
             distance = min(phonetic_distance(word, source) for source in heard)

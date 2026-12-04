@@ -405,10 +405,27 @@ class LiveSession:
         emit(self.session_id, self.event_seq, kind, version=self.contract_version, **fields)
 
     def ready(self):
-        if self.foreground_enabled:
-            # Prepare the acoustic reviewer before recording starts. Otherwise a
-            # cold frozen worker silently misses the first minutes of speech.
-            self._start_foreground_client()
+        # The generic word list and pronunciations must be ready before the
+        # microphone begins sending frames. Cold initialization during a
+        # segment submission would block the live audio consumer.
+        warm_lexicon = (self.review_enabled and self.review_llama.is_file() and
+                        self.review_model.is_file())
+        if warm_lexicon and self.foreground_enabled:
+            # Foreground worker startup is already a long preparation step.
+            # Prepare the independent lexicon in parallel, then join before
+            # emitting ready. Neither job runs while capture is active.
+            from boundary_lexical import LexicalRanker
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-lexicon') as pool:
+                future = pool.submit(LexicalRanker)
+                self._start_foreground_client()
+                self.review_ranker = future.result()
+        else:
+            if warm_lexicon:
+                from boundary_lexical import LexicalRanker
+                self.review_ranker = LexicalRanker()
+            if self.foreground_enabled:
+                # A cold frozen worker could miss the first minutes of speech.
+                self._start_foreground_client()
         fields = {"algorithm_config_sha256": self.config.digest()}
         if self.strategy_version == 3:
             fields["asr_strategy_id"] = "B3"
