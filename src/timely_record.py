@@ -806,7 +806,7 @@ def filter_unconfirmed_claims(minutes: dict, transcript: dict) -> list[str]:
     warnings = []
     patterns = {
         "decisions": re.compile(r"决定|确定|同意|通过|拍板|定了|已定|decided|agreed|approved", re.I),
-        "action_items": re.compile(r"负责|安排.{0,12}(做|完成|提交|确认|核对)|请.{0,12}(做|完成|提交|确认|核对)|(?:需要|必须|要).{0,15}(完成|提交|确认|核对|整理|提供)|(?:下周|明天|今天).{0,15}(完成|提交|确认|核对)|assigned|will complete|need to submit", re.I),
+        "action_items": re.compile(r"负责|安排.{0,12}(做|完成|提交|确认|核对)|请.{0,12}(做|完成|提交|确认|核对)|(?:需要|必须).{0,15}(完成|提交|确认|核对|整理|提供)|(?:我|我们|你|你们|甲方|乙方)要.{0,15}(完成|提交|确认|核对|整理|提供)|(?:下周|明天|今天).{0,15}(完成|提交|确认|核对)|assigned|will complete|need to submit", re.I),
     }
     for kind, pattern in patterns.items():
         retained = []
@@ -903,7 +903,9 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
     def generate(prompt_text: str, label: str, allowed_ids: set[str], token_limit: int | None = None) -> dict:
         grammar_path = run / "raw" / f"{label}.gbnf"
         grammar_path.parent.mkdir(exist_ok=True)
-        grammar_path.write_text(summary_grammar(merged["languages"], sorted(allowed_ids)), encoding="utf-8")
+        grammar_path.write_text(summary_grammar(merged["languages"], sorted(allowed_ids),
+            max_items=config.get("summary_max_items_per_section"),
+            text_chars=config.get("summary_text_chars")), encoding="utf-8")
         chat_prompt = "<|im_start|>user\n" + prompt_text + "<|im_end|>\n<|im_start|>assistant\n"
         if config["summary"] == "llama_cpp_mobile":
             chat_prompt += "<think>\n\n</think>\n"
@@ -913,13 +915,19 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
         raw_path = run / "raw" / f"{label}.txt"
         raw_path.parent.mkdir(exist_ok=True)
         raw_path.write_text(p.stdout, encoding="utf-8")
-        return json_from_text(p.stdout)
+        try:
+            return json_from_text(p.stdout)
+        except DemoError as error:
+            if error.code == "SUMMARY_SCHEMA_INVALID" and "[end of text]" not in p.stdout:
+                raise DemoError("SUMMARY_OUTPUT_TRUNCATED", "Summary JSON hit its output token limit") from error
+            raise
     def checked_candidate(prompt_text: str, label: str, allowed_ids: set[str], attempts: int = 2,
                           token_limit: int | None = None) -> dict:
         problem = ""
+        limit = int(token_limit or config.get("summary_max_tokens", 1000 if config["summary"] == "llama_cpp_mobile" else 1200))
         for attempt in range(attempts):
             try:
-                candidate = generate(prompt_text + problem, label + (f"_retry{attempt}" if attempt else ""), allowed_ids, token_limit)
+                candidate = generate(prompt_text + problem, label + (f"_retry{attempt}" if attempt else ""), allowed_ids, limit)
                 provisional = empty_minutes(lang)
                 provisional["status"], provisional["review_required"] = "draft", True
                 seq = 0
@@ -939,12 +947,20 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
             except DemoError as e:
                 # A timed-out or failed native process will not be repaired by
                 # repeating the same expensive invocation. Retry only bad JSON.
-                if e.code not in ("SUMMARY_SCHEMA_INVALID", "EVIDENCE_REF_INVALID") or attempt + 1 == attempts:
+                if e.code not in ("SUMMARY_SCHEMA_INVALID", "SUMMARY_OUTPUT_TRUNCATED", "EVIDENCE_REF_INVALID") or attempt + 1 == attempts:
                     raise
-                problem = f"\nYour prior JSON failed validation: {e.code}: {e}. Valid segment IDs: {', '.join(sorted(allowed_ids))}. Correct the structure and references; return the complete object again."
+                if e.code == "SUMMARY_OUTPUT_TRUNCATED":
+                    limit = min(max(limit + 600, limit * 2), 3200)
+                    problem = "\nThe prior output stopped before the JSON object was complete. Use short wording and fewer items; return all six arrays and close the JSON object."
+                else:
+                    problem = f"\nYour prior JSON failed validation: {e.code}: {e}. Valid segment IDs: {', '.join(sorted(allowed_ids))}. Correct the structure and references; return the complete object again."
         raise DemoError("SUMMARY_SCHEMA_INVALID", "Repair exhausted")
     for idx, group in enumerate(groups):
         group_ids = {line.split(" ", 1)[0] for line in group}
+        bounded_note = (f"Each JSON array has at most {int(config['summary_max_items_per_section'])} items. "
+            f"Each text value has at most {int(config['summary_text_chars'])} characters. "
+            "Use short complete sentences and preserve key facts over repeated detail. "
+            if config.get("summary_max_items_per_section") and config.get("summary_text_chars") else "")
         prompt = (
             "You are writing cautious meeting minutes from ASR, which may contain errors. /no_think "
             "Return ONLY one valid JSON object, no markdown, no commentary. Do not invent decisions, owners or dates. "
@@ -958,7 +974,7 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
             "An action item requires an explicit commitment or assignment. Questions, suggestions, descriptions of existing scope, and background context are not action items. "
             "A decision requires explicit agreement; discussion or speculation is not a decision. Prefer empty arrays to unsupported claims. "
             "Do not create abstract items from filler words, short acknowledgements, or unclear ASR fragments. "
-            "Use null for unstated owner or due date. "
+            "Use null for unstated owner or due date. " + bounded_note +
             f"Meeting date: {meeting_date or 'not supplied'}; timezone: {timezone or 'not supplied'}; "
             "do not resolve relative dates without both.\nSOURCE:\n" + "\n".join(group) + "\nJSON:"
         )
@@ -990,7 +1006,7 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
                 claim_no += 1
                 item["claim_id"] = f"claim_{claim_no:04d}"
                 merged[key].append(item)
-    if len(groups) > 1:
+    if len(groups) > 1 and not config.get("summary_skip_global_merge", False):
         validate_minutes(merged, transcript, lang)
         source_refs = {sid for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions") for item in merged[key] for sid in item["segment_ids"]}
         if not source_refs:
@@ -1003,7 +1019,8 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
             "Each surviving item must keep one to four of its most direct original segment_ids. "
             "Claim items use {texts:{zh:string,en:string},segment_ids:[string]}; "
             "action items use {task_texts:{zh:string,en:string},owner_text:string|null,due_date_text:string|null,due_date_iso:string|null,segment_ids:[string]}. "
-            f"Languages: {','.join(merged['languages'])}; omit other language keys.\nPROVISIONAL:\n"
+            f"Languages: {','.join(merged['languages'])}; omit other language keys. "
+            + bounded_note + "\nPROVISIONAL:\n"
             + json.dumps({k: merged[k] for k in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions")}, ensure_ascii=False)
             + "\nJSON:"
         )

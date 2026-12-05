@@ -193,7 +193,8 @@ def publish(managed_root: Path, job_id: str, parent_run_id: str, new_run_id: str
         summary_work.mkdir()
         shutil.copyfile(run_staging / 'summary_input.json', summary_work / 'transcript.json')
         config = {'summary': 'llama_cpp_desktop', 'summary_window_chars': 4000,
-                  'summary_max_tokens': 1200, 'summary_global_max_tokens': 1800}
+                  'summary_max_tokens': 1800, 'summary_max_items_per_section': 8,
+                  'summary_text_chars': 100, 'summary_skip_global_merge': True}
         core.summary_stage(summary_work, config, {
             'summary_runtime': {'path': str(llama_path)}, 'summary': {'path': str(model)}},
             summary_lang, meeting_date, timezone)
