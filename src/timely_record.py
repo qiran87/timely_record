@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -896,10 +897,40 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
         size += len(line)
     if current:
         groups.append(current)
+    if config.get("summary_compact_source"):
+        compact = {s["id"]: f'{s["id"]} {s["text"]}' for s in transcript["segments"]}
+        groups = [[compact[line.split(" ", 1)[0]] for line in group] for group in groups]
     merged = empty_minutes(lang)
     merged["status"] = "draft"
     merged["review_required"] = True
     claim_no = 0
+    cache_root = Path(config["summary_checkpoint_dir"]) if config.get("summary_checkpoint_dir") else None
+    if cache_root is not None:
+        if cache_root.is_symlink():
+            raise DemoError("LIVE_PATH_INVALID", "Summary checkpoint directory is a symlink")
+        cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        model_path = Path(paths["summary"]["path"])
+        model_stat = model_path.stat()
+        model_identity = (str(model_path.resolve()), model_stat.st_dev, model_stat.st_ino,
+                          model_stat.st_size, model_stat.st_mtime_ns)
+        runtime_path = Path(paths["summary_runtime"]["path"])
+        runtime_stat = runtime_path.stat()
+        runtime_identity = (str(runtime_path.resolve()), runtime_stat.st_dev, runtime_stat.st_ino,
+                            runtime_stat.st_size, runtime_stat.st_mtime_ns)
+    else:
+        model_identity = None
+        runtime_identity = None
+    def checkpoint_path(prompt_text: str, label: str, allowed_ids: set[str], limit: int) -> Path | None:
+        if cache_root is None:
+            return None
+        identity = {"prompt": prompt_text, "label": label, "ids": sorted(allowed_ids),
+                    "language": lang, "meeting_date": meeting_date, "timezone": timezone,
+                    "model": model_identity, "runtime": runtime_identity,
+                    "max_tokens": limit, "grammar": summary_grammar(merged["languages"],
+                    sorted(allowed_ids), max_items=config.get("summary_max_items_per_section"),
+                    text_chars=config.get("summary_text_chars"))}
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        return cache_root / f"{label}-{key}.json"
     def generate(prompt_text: str, label: str, allowed_ids: set[str], token_limit: int | None = None) -> dict:
         grammar_path = run / "raw" / f"{label}.gbnf"
         grammar_path.parent.mkdir(exist_ok=True)
@@ -923,26 +954,45 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
             raise
     def checked_candidate(prompt_text: str, label: str, allowed_ids: set[str], attempts: int = 2,
                           token_limit: int | None = None) -> dict:
+        def verify(value: dict) -> None:
+            provisional = empty_minutes(lang)
+            provisional["status"], provisional["review_required"] = "draft", True
+            seq = 0
+            for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions"):
+                values = value.get(key) if isinstance(value, dict) else None
+                if not isinstance(values, list):
+                    raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} must be an array")
+                for item in values:
+                    if not isinstance(item, dict):
+                        raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} item must be an object")
+                    if not set(item.get("segment_ids", [])) <= allowed_ids:
+                        raise DemoError("EVIDENCE_REF_INVALID", f"{key} cited a segment outside its source window")
+                    seq += 1
+                    provisional[key].append({**item, "claim_id": f"claim_{seq:04d}"})
+            validate_minutes(provisional, transcript, lang)
         problem = ""
         limit = int(token_limit or config.get("summary_max_tokens", 1000 if config["summary"] == "llama_cpp_mobile" else 1200))
         for attempt in range(attempts):
+            label_now = label + (f"_retry{attempt}" if attempt else "")
+            prompt_now = prompt_text + problem
+            saved = checkpoint_path(prompt_now, label_now, allowed_ids, limit)
             try:
-                candidate = generate(prompt_text + problem, label + (f"_retry{attempt}" if attempt else ""), allowed_ids, limit)
-                provisional = empty_minutes(lang)
-                provisional["status"], provisional["review_required"] = "draft", True
-                seq = 0
-                for key in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions"):
-                    values = candidate.get(key)
-                    if not isinstance(values, list):
-                        raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} must be an array")
-                    for item in values:
-                        if not isinstance(item, dict):
-                            raise DemoError("SUMMARY_SCHEMA_INVALID", f"{key} item must be an object")
-                        if not set(item.get("segment_ids", [])) <= allowed_ids:
-                            raise DemoError("EVIDENCE_REF_INVALID", f"{key} cited a segment outside its source window")
-                        seq += 1
-                        provisional[key].append({**item, "claim_id": f"claim_{seq:04d}"})
-                validate_minutes(provisional, transcript, lang)
+                candidate = None
+                if saved is not None and saved.is_file() and not saved.is_symlink():
+                    try:
+                        candidate = read(saved)
+                        verify(candidate)
+                    except (OSError, ValueError, DemoError, TypeError):
+                        candidate = None
+                        try:
+                            saved.unlink()
+                        except OSError:
+                            pass
+                if candidate is None:
+                    candidate = generate(prompt_now, label_now, allowed_ids, limit)
+                    verify(candidate)
+                if saved is not None and (not saved.exists() or saved.is_symlink()):
+                    dump(saved, candidate)
                 return candidate
             except DemoError as e:
                 # A timed-out or failed native process will not be repaired by
@@ -955,12 +1005,18 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
                 else:
                     problem = f"\nYour prior JSON failed validation: {e.code}: {e}. Valid segment IDs: {', '.join(sorted(allowed_ids))}. Correct the structure and references; return the complete object again."
         raise DemoError("SUMMARY_SCHEMA_INVALID", "Repair exhausted")
+    summary_started = time.monotonic()
     for idx, group in enumerate(groups):
         group_ids = {line.split(" ", 1)[0] for line in group}
         bounded_note = (f"Each JSON array has at most {int(config['summary_max_items_per_section'])} items. "
             f"Each text value has at most {int(config['summary_text_chars'])} characters. "
             "Use short complete sentences and preserve key facts over repeated detail. "
             if config.get("summary_max_items_per_section") and config.get("summary_text_chars") else "")
+        if config.get("summary_diverse_coverage"):
+            bounded_note += ("Cover distinct substantive source regions in order, with at most one item "
+                "for the same fact. Preserve explicit contrast, conditions and examples. "
+                "Do not replace later source facts with repeated earlier plans or questions. "
+                "Do not turn a question into an asserted fact. ")
         prompt = (
             "You are writing cautious meeting minutes from ASR, which may contain errors. /no_think "
             "Return ONLY one valid JSON object, no markdown, no commentary. Do not invent decisions, owners or dates. "
@@ -1052,6 +1108,46 @@ def summary_stage(run: Path, config: dict, paths: dict, lang: str, meeting_date:
         dump(run / "minutes_pre_filter.json", merged)
     filter_unconfirmed_claims(merged, transcript)
     filter_fragment_abstracts(merged, transcript)
+    if config.get("summary_numbered_list_recall") and lang == "zh":
+        from summary_recall import (append_list_details, checked_items, choose_numbered_list,
+                                    list_grammar, list_prompt, parse_list_text)
+        candidate = choose_numbered_list(transcript["segments"])
+        if candidate is not None:
+            before_review = deepcopy(merged)
+            try:
+                review_grammar = run / "raw" / "summary_numbered_list.gbnf"
+                review_grammar.parent.mkdir(exist_ok=True)
+                review_grammar.write_text(list_grammar([s["id"] for s in candidate.segments]),
+                                          encoding="utf-8")
+                review_prompt = ("<|im_start|>user\n" + list_prompt(candidate) +
+                                 "<|im_end|>\n<|im_start|>assistant\n")
+                args = [paths["summary_runtime"]["path"], "-m", paths["summary"]["path"],
+                        "-p", review_prompt, "-n", "800", "-c", "8192",
+                        "-t", str(min(6, max(1, os.cpu_count() or 1))), "--temp", "0",
+                        "--no-display-prompt", "-no-cnv", "--grammar-file",
+                        str(review_grammar), "-ngl", "0"]
+                result = command(args, run / "logs" / "summary_numbered_list.log",
+                                 timeout=int(config.get("summary_numbered_list_timeout_seconds", 100)))
+                (run / "raw" / "summary_numbered_list.txt").write_text(result.stdout,
+                                                                         encoding="utf-8")
+                items = checked_items(parse_list_text(result.stdout), candidate)
+                notes = append_list_details(merged, transcript, candidate, items)
+                validate_minutes(merged, transcript, lang)
+                elapsed = time.monotonic() - summary_started
+                dump(run / "summary_numbered_list_meta.json", {
+                    "schema_version": "summary_numbered_list_meta.v1",
+                    "source_markers": list(candidate.markers), "appended_items": len(merged["abstract"]) - len(before_review["abstract"]),
+                    "total_stage_seconds": round(elapsed, 3), "review_notes": notes,
+                    "outcome": "applied"})
+            except (DemoError, ValueError, OSError) as error:
+                merged = before_review
+                code = error.code if isinstance(error, DemoError) else type(error).__name__
+                try:
+                    dump(run / "summary_numbered_list_meta.json", {
+                        "schema_version": "summary_numbered_list_meta.v1", "outcome": "omitted",
+                        "reason_code": code})
+                except OSError:
+                    pass
     validate_minutes(merged, transcript, lang)
     if not any(merged[k] for k in ("abstract", "topics", "decisions", "action_items", "risks", "open_questions")):
         merged.setdefault("merge_warnings", []).append("Speech was transcribed but the summary model produced no supported claims")

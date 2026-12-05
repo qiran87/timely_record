@@ -497,7 +497,8 @@ def execute(core, request_path: str, runtime: dict) -> int:
         shutil.copyfile(run / 'summary_input.json', summary_work / 'transcript.json')
         config = {'summary': 'llama_cpp_desktop', 'summary_window_chars': 4000,
                   'summary_max_tokens': 1800, 'summary_max_items_per_section': 8,
-                  'summary_text_chars': 100, 'summary_skip_global_merge': True}
+                  'summary_text_chars': 100, 'summary_skip_global_merge': True,
+                  'summary_checkpoint_dir': str(root / 'runs' / job_id / 'summary_checkpoint')}
         model = Path(runtime['model_root']) / 'summary-q4/Qwen3-4B-Instruct-2507-Q4_K_M.gguf'
         if not model.is_file() or not Path(runtime['llama_path']).is_file():
             raise LiveFinalizeError('MODEL_NOT_READY')
