@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from live_algorithm import AlgorithmConfig, CanonicalFrameClock, PcmWindow
+from live_algorithm import AlgorithmConfig, CanonicalFrameClock, LiveOverloaded, PcmWindow
 from live_session import AUDIO_META, LiveSession, StatefulResampler
 
 
@@ -60,6 +60,34 @@ class JournalStub:
 
 
 class LiveHardCutTailTests(unittest.TestCase):
+    def test_capacity_guard_releases_only_confirmed_context(self):
+        session = LiveSession.__new__(LiveSession)
+        session.pcm = PcmWindow(17 * 16000)
+        session.pcm.append(0, np.arange(271000, dtype=np.float32))
+        session.committed_end = 9 * 16000
+        session.active_start = 10 * 16000
+        session.pcm_guard_events = 0
+        session.pcm_guard_released_samples = 0
+        session.frames = deque()
+        session.nemo = NullNemo()
+        active = session.pcm.read(session.active_start, session.pcm.end)
+        session._make_pcm_room(272600)
+        self.assertEqual(session.pcm.start, 272600 - 17 * 16000)
+        np.testing.assert_array_equal(session.pcm.read(session.active_start, session.pcm.end), active)
+        session.pcm.append(271000, np.zeros(1600, dtype=np.float32))
+        self.assertEqual(session.pcm_guard_events, 1)
+        self.assertEqual(session.pcm_guard_released_samples, 272600 - 17 * 16000)
+
+    def test_capacity_guard_never_evicts_unconfirmed_audio(self):
+        session = LiveSession.__new__(LiveSession)
+        session.pcm = PcmWindow(17 * 16000)
+        session.pcm.append(0, np.ones(17 * 16000, dtype=np.float32))
+        session.committed_end = 0
+        session.active_start = 0
+        with self.assertRaises(LiveOverloaded):
+            session._make_pcm_room(17 * 16000 + 1600)
+        self.assertEqual(session.pcm.start, 0)
+
     def check_frame_crossing(self, frame_sizes, reason):
         session = LiveSession.__new__(LiveSession)
         session.session_id = str(uuid.uuid4())

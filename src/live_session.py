@@ -398,6 +398,8 @@ class LiveSession:
         self.clock = CanonicalFrameClock()
         self.resampler = StatefulResampler()
         self.pcm = PcmWindow(self.config.pcm_limit_samples)
+        self.pcm_guard_events = 0
+        self.pcm_guard_released_samples = 0
         self.frames = deque()
         self.evidence_gaps = deque()
         self.source_seq = 0
@@ -1796,6 +1798,29 @@ class LiveSession:
             self.review_metrics['model_calls'] += 1
         self._prune_recent_review_text()
 
+    def _make_pcm_room(self, next_end):
+        """Discard only confirmed context if the next frame would fill the ring.
+
+        Recent confirmed audio is kept for optional acoustic reviews. A new
+        speech epoch can begin slightly after that retained context, so its
+        eight-second hard cut may be reached one frame after the 17-second
+        ring fills. Keep every unconfirmed sample and let the next frame in.
+        """
+        required_start = next_end - self.pcm.capacity
+        if required_start <= self.pcm.start:
+            return
+        protected_start = min(self.committed_end,
+                              self.active_start if self.active_start is not None
+                              else self.committed_end)
+        if required_start > protected_start:
+            raise LiveOverloaded("LIVE_OVERLOADED: unconfirmed PCM exceeds hard limit")
+        old_start = self.pcm.start
+        self.pcm.release_before(required_start)
+        self.pcm_guard_events += 1
+        self.pcm_guard_released_samples += required_start - old_start
+        while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
+            self.frames.popleft()
+
     def audio(self, payload):
         self._poll_span_review()
         if getattr(self, 'overlap_turn_enabled', False):
@@ -1815,6 +1840,7 @@ class LiveSession:
         start, end = self.clock.accept(seq, input_start, rate, count, len(canonical))
         if end > self.request["remaining_capture_ms"] * 16 or start != self.pcm.end:
             raise LiveSessionError("LIVE_DURATION_LIMIT")
+        self._make_pcm_room(end)
         self.pcm.append(start, canonical)
         if getattr(self, 'strategy_version', 1) in (4, 5, 6, 7, 8):
             self._capture_context_windows()
@@ -1904,7 +1930,9 @@ class LiveSession:
             if self.turn_shadow_pending:
                 self.turn_shadow.write(json.dumps({'kind': 'run', **self.turn_shadow_pending}, ensure_ascii=False) + '\n')
                 self.turn_shadow_pending = None
-            self.turn_shadow.write(json.dumps({'kind': 'summary', **self.turn_tracker.counters}) + '\n')
+            self.turn_shadow.write(json.dumps({'kind': 'summary', **self.turn_tracker.counters,
+                'pcm_guard_events': self.pcm_guard_events,
+                'pcm_guard_released_samples': self.pcm_guard_released_samples}) + '\n')
             self.turn_shadow.flush()
         if getattr(self, 'contract_version', 1) in (2, 3):
             if self.pending_preview and self.review_ranker:
