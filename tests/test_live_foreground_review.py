@@ -1,5 +1,6 @@
 """Foreground evidence may clarify text ownership without erasing overlap."""
 import unittest
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
@@ -32,6 +33,29 @@ def turn(start, end, label='local_a'):
 
 
 class ForegroundReviewTests(unittest.TestCase):
+    def test_offline_worker_ignores_build_machine_openssl_config(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'config.yaml').write_text('test: true\n')
+            worker = root / 'worker.py'
+            worker.write_text('import json, os\nfrom pathlib import Path\n'
+                              'Path(__file__).with_name("openssl_env").write_text('
+                              'os.environ.get("OPENSSL_CONF", ""))\n'
+                              'print(json.dumps({"kind": "ready"}), flush=True)\n')
+            previous = os.environ.get('OPENSSL_CONF')
+            os.environ['OPENSSL_CONF'] = str(root / 'missing-build-config')
+            try:
+                client = PyannoteForegroundClient([sys.executable, str(worker)], root)
+                try:
+                    self.assertEqual((root / 'openssl_env').read_text(), os.devnull)
+                finally:
+                    client.close()
+            finally:
+                if previous is None:
+                    os.environ.pop('OPENSSL_CONF', None)
+                else:
+                    os.environ['OPENSSL_CONF'] = previous
+
     def test_cold_start_cancels_before_pause_flush_timeout(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

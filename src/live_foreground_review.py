@@ -25,7 +25,11 @@ class PyannoteForegroundClient:
         if (not command or not Path(command[0]).is_file() or
                 not model_dir.is_dir() or not (model_dir / 'config.yaml').is_file()):
             raise ForegroundReviewError('FOREGROUND_MODEL_MISSING')
-        env = {**os.environ, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
+        # This offline worker only uses OpenSSL for local library imports. A
+        # frozen libcrypto may carry its build machine's openssl.cnf path;
+        # opening that path can stall a cold installed launch on macOS.
+        env = {**os.environ, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
+               'OPENSSL_CONF': os.devnull}
         self.proc = subprocess.Popen([*command, '--model-dir', str(model_dir)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1, env=env)

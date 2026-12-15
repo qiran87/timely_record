@@ -123,6 +123,7 @@ class LiveST2SuccessorConfig(LiveST2OverlapConfig):
     """Opt-in successor-confirmed review of a weak turn inside the prior source."""
 
     successor_tail_review_policy: str = 'bounded_successor_posterior_tail_v1'
+    pcm_limit_samples: int = 20 * SAMPLE_RATE
 
 
 class LiveOverloaded(RuntimeError):
@@ -167,8 +168,8 @@ class PcmWindow:
 
     def __init__(self, capacity: int):
         import numpy as np
-        if not 0 < capacity <= 17 * SAMPLE_RATE:
-            raise ValueError("PCM capacity must be within 17 seconds")
+        if not 0 < capacity <= 20 * SAMPLE_RATE:
+            raise ValueError("PCM capacity must be within 20 seconds")
         self.data = np.empty(capacity, dtype=np.float32)
         self.capacity = capacity
         self.start = 0

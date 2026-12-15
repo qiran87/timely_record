@@ -400,6 +400,9 @@ class LiveSession:
         self.pcm = PcmWindow(self.config.pcm_limit_samples)
         self.pcm_guard_events = 0
         self.pcm_guard_released_samples = 0
+        self.pcm_proactive_events = 0
+        self.pcm_proactive_released_samples = 0
+        self.pcm_peak_retained_samples = 0
         self.frames = deque()
         self.evidence_gaps = deque()
         self.source_seq = 0
@@ -1799,12 +1802,10 @@ class LiveSession:
         self._prune_recent_review_text()
 
     def _make_pcm_room(self, next_end):
-        """Discard only confirmed context if the next frame would fill the ring.
+        """Fallback if a frame arrives before proactive retention makes room.
 
-        Recent confirmed audio is kept for optional acoustic reviews. A new
-        speech epoch can begin slightly after that retained context, so its
-        eight-second hard cut may be reached one frame after the 17-second
-        ring fills. Keep every unconfirmed sample and let the next frame in.
+        Never evict unconfirmed audio. Regular cleanup runs after every frame;
+        this path also handles unusually long pending context or frame sizes.
         """
         required_start = next_end - self.pcm.capacity
         if required_start <= self.pcm.start:
@@ -1818,6 +1819,29 @@ class LiveSession:
         self.pcm.release_before(required_start)
         self.pcm_guard_events += 1
         self.pcm_guard_released_samples += required_start - old_start
+        while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
+            self.frames.popleft()
+
+    def _release_confirmed_pcm(self):
+        """Slide the confirmed context after each frame, without losing review crops."""
+        # A VAD final can end before the latest input frame. Keep two extra
+        # seconds so an optional 10-second foreground crop is still available
+        # when the span review schedules it just after that final.
+        target = self.pcm.end - 12 * 16000
+        protected_start = min(self.committed_end,
+                              self.active_start if self.active_start is not None
+                              else self.committed_end)
+        target = min(target, protected_start)
+        pending = self.context_pending
+        if pending is not None and self.pcm.end - pending['seam'] <= 8 * 16000:
+            target = min(target, pending['seam'] - 7 * 16000)
+        target = max(self.pcm.start, target)
+        if target <= self.pcm.start:
+            return
+        released = target - self.pcm.start
+        self.pcm.release_before(target)
+        self.pcm_proactive_events += 1
+        self.pcm_proactive_released_samples += released
         while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
             self.frames.popleft()
 
@@ -1842,6 +1866,8 @@ class LiveSession:
             raise LiveSessionError("LIVE_DURATION_LIMIT")
         self._make_pcm_room(end)
         self.pcm.append(start, canonical)
+        self.pcm_peak_retained_samples = max(self.pcm_peak_retained_samples,
+                                             self.pcm.retained_samples)
         if getattr(self, 'strategy_version', 1) in (4, 5, 6, 7, 8):
             self._capture_context_windows()
         self.vad.accept_waveform(canonical)
@@ -1904,6 +1930,7 @@ class LiveSession:
                     foreground_keep)))
             while self.frames and round(self.frames[0][0] * self.nemo.frame_seconds * 16000) < self.pcm.start:
                 self.frames.popleft()
+        self._release_confirmed_pcm()
 
     def stop(self, value):
         if (not self.started or value.get("session_id") != self.session_id or
@@ -1932,7 +1959,10 @@ class LiveSession:
                 self.turn_shadow_pending = None
             self.turn_shadow.write(json.dumps({'kind': 'summary', **self.turn_tracker.counters,
                 'pcm_guard_events': self.pcm_guard_events,
-                'pcm_guard_released_samples': self.pcm_guard_released_samples}) + '\n')
+                'pcm_guard_released_samples': self.pcm_guard_released_samples,
+                'pcm_proactive_events': self.pcm_proactive_events,
+                'pcm_proactive_released_samples': self.pcm_proactive_released_samples,
+                'pcm_peak_retained_samples': self.pcm_peak_retained_samples}) + '\n')
             self.turn_shadow.flush()
         if getattr(self, 'contract_version', 1) in (2, 3):
             if self.pending_preview and self.review_ranker:

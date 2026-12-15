@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from live_algorithm import AlgorithmConfig, CanonicalFrameClock, LiveOverloaded, PcmWindow
+from live_algorithm import AlgorithmConfig, CanonicalFrameClock, LiveB2Config, LiveOverloaded, LiveST2SuccessorConfig, PcmWindow
 from live_session import AUDIO_META, LiveSession, StatefulResampler
 
 
@@ -60,6 +60,58 @@ class JournalStub:
 
 
 class LiveHardCutTailTests(unittest.TestCase):
+    def test_current_live_strategy_has_twenty_second_capacity(self):
+        self.assertEqual(AlgorithmConfig().pcm_limit_samples, 17 * 16000)
+        self.assertEqual(LiveB2Config().pcm_limit_samples, 17 * 16000)
+        self.assertEqual(LiveST2SuccessorConfig().pcm_limit_samples, 20 * 16000)
+        self.assertEqual(PcmWindow(20 * 16000).capacity, 20 * 16000)
+        with self.assertRaises(ValueError):
+            PcmWindow(20 * 16000 + 1)
+
+    def test_confirmed_pcm_slides_during_continuous_speech(self):
+        session = LiveSession.__new__(LiveSession)
+        session.pcm = PcmWindow(20 * 16000)
+        session.pcm.append(0, np.arange(9 * 16000, dtype=np.float32))
+        session.committed_end = 8 * 16000
+        session.active_start = 8 * 16000
+        session.context_pending = None
+        session.pcm_proactive_events = 0
+        session.pcm_proactive_released_samples = 0
+        session.frames = deque()
+        session.nemo = NullNemo()
+        for _ in range(70):
+            end = session.pcm.end
+            session.pcm.append(end, np.zeros(1600, dtype=np.float32))
+            session._release_confirmed_pcm()
+        self.assertEqual(session.pcm.end, 16 * 16000)
+        self.assertEqual(session.pcm.start, 4 * 16000)
+        self.assertEqual(session.pcm.retained_samples, 12 * 16000)
+        self.assertGreater(session.pcm_proactive_events, 0)
+        # A VAD final may end half a second before the newest input frame;
+        # its ten-second foreground review crop must still be readable.
+        self.assertEqual(len(session.pcm.read(5 * 16000 + 8000,
+                                              15 * 16000 + 8000)), 10 * 16000)
+        np.testing.assert_array_equal(session.pcm.read(8 * 16000, 9 * 16000),
+                                      np.arange(8 * 16000, 9 * 16000, dtype=np.float32))
+
+    def test_confirmed_pcm_keeps_pending_seam_context(self):
+        session = LiveSession.__new__(LiveSession)
+        session.pcm = PcmWindow(20 * 16000)
+        session.pcm.append(0, np.ones(16 * 16000, dtype=np.float32))
+        session.committed_end = 8 * 16000
+        session.active_start = 8 * 16000
+        session.context_pending = {'seam': 8 * 16000}
+        session.pcm_proactive_events = 0
+        session.pcm_proactive_released_samples = 0
+        session.frames = deque()
+        session.nemo = NullNemo()
+        session._release_confirmed_pcm()
+        self.assertEqual(session.pcm.start, 16000)
+        self.assertEqual(session.pcm.retained_samples, 15 * 16000)
+        session.context_pending = None
+        session._release_confirmed_pcm()
+        self.assertEqual(session.pcm.start, 4 * 16000)
+
     def test_capacity_guard_releases_only_confirmed_context(self):
         session = LiveSession.__new__(LiveSession)
         session.pcm = PcmWindow(17 * 16000)
@@ -105,6 +157,10 @@ class LiveHardCutTailTests(unittest.TestCase):
         session.source_seq = 0
         session.committed_end = 0
         session.active_start = None
+        session.context_pending = None
+        session.pcm_peak_retained_samples = 0
+        session.pcm_proactive_events = 0
+        session.pcm_proactive_released_samples = 0
         session.preview_id = None
         session.preview_revision = 0
         session.last_preview = ""
